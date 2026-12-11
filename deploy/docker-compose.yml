@@ -1,0 +1,53 @@
+# Production stack for https://swarmshare.onebusiness.ai
+#   docker compose -f deploy/docker-compose.yml up -d --build
+# Put release binaries in ./downloads (named swarmshare-<version>-<target>.<ext>).
+name: swarmshare
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:-swarmshare.onebusiness.ai}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [coordinator]
+
+  coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/coordinator.Dockerfile
+    restart: unless-stopped
+    environment:
+      RUST_LOG: info
+      RELAY_URL: https://${PUBLIC_HOST:-swarmshare.onebusiness.ai}
+      RELAY_ACCESS: registered
+      REGISTRATION_TOKEN: ${REGISTRATION_TOKEN:-}   # optional: make registration invite-only
+    volumes:
+      - ./downloads:/srv/downloads:ro
+      - coordinator-data:/var/lib/swarmshare
+    expose: ["8080"]
+
+  relay:
+    build:
+      context: .
+      dockerfile: relay.Dockerfile
+    restart: unless-stopped   # retries until Caddy has obtained the certificate
+    ports:
+      - "7842:7842/udp"       # QUIC address discovery (must be public)
+    volumes:
+      - ./relay.toml:/etc/iroh-relay/relay.toml:ro
+      - caddy-data:/caddy-data:ro
+    depends_on: [caddy, coordinator]
+
+volumes:
+  caddy-data:
+  caddy-config:
+  coordinator-data:

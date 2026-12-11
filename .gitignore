@@ -1,0 +1,7 @@
+/target
+*.part
+.DS_Store
+deploy/.env
+deploy/downloads/*
+!deploy/downloads/.gitkeep
+/dist

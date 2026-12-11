@@ -1,0 +1,23 @@
+# Local development: coordinator on http://localhost:8080, relay in --dev mode on :3340.
+#   docker compose -f deploy/docker-compose.dev.yml up --build
+#   swarmshare --relay http://localhost:3340 send <file>
+name: swarmshare-dev
+
+services:
+  coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/coordinator.Dockerfile
+    ports: ["${COORDINATOR_PORT:-8080}:8080"]
+    environment:
+      RELAY_URL: http://localhost:3340
+      RELAY_ACCESS: open
+    volumes:
+      - ./downloads:/srv/downloads:ro
+
+  relay:
+    build:
+      context: .
+      dockerfile: relay.Dockerfile
+    command: ["--dev"]
+    ports: ["3340:3340"]

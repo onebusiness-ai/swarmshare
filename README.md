@@ -1,0 +1,83 @@
+# SwarmShare
+
+Send big files straight to people you trust. SwarmShare moves files directly between
+devices (Windows, macOS, Linux), with no cloud storage in between and no size limit. If a
+connection drops, it picks up exactly where it left off.
+
+- **Mutual contacts only.** Each device gets a short Device ID (like `K7Q2-9XMA-3FDP`). Two
+  devices can exchange files only after both have added each other. There is no directory and
+  no search.
+- **Direct and encrypted.** Connections use QUIC via [iroh](https://iroh.computer): hole
+  punching when possible, an end-to-end encrypted relay when not.
+- **Verified and resumable.** Files move in 1 MiB chunks, each checked with BLAKE3 before it
+  counts. Downloads survive restarts and network changes.
+- **Fast.** Chunks download over parallel streams. Swarm downloads (from every contact who
+  already has a file, at once) are on the roadmap.
+- **One program.** `swarmshare` opens the desktop app; `swarmshare <command>` is the CLI.
+
+## Install
+
+macOS and Linux:
+```sh
+curl -fsSL https://swarmshare.onebusiness.ai/install.sh | sh
+```
+Windows (PowerShell):
+```powershell
+irm https://swarmshare.onebusiness.ai/install.ps1 | iex
+```
+The installers need no admin rights, verify the download's SHA-256, add SwarmShare to your
+Applications folder, Start menu or app menu, and update it when run again. Builds are also on
+the [download page](https://swarmshare.onebusiness.ai/#download).
+
+## Use
+
+Open SwarmShare, copy your Device ID and send it to a friend; add theirs under **Contacts**.
+Then drop files on the **Send** page and tick who gets them. They see the file in their
+**Inbox** and accept it; it downloads straight from your device.
+
+From a terminal:
+```sh
+swarmshare id                          # your Device ID
+swarmshare contacts add K7Q2-9XMA-3FDP # both sides add each other
+swarmshare send report.pdf --to K7Q2-9XMA-3FDP
+swarmshare --help
+```
+
+## How it works
+
+```
+crates/app     the swarmshare program: egui desktop app + CLI, transfer engine
+crates/proto   wire types shared by app and server
+crates/server  the coordinator: device registry, contacts, offers, tracker, relay access
+deploy/        Docker Compose files for running your own coordinator and relay
+```
+
+The coordinator only introduces devices: it stores Device IDs, names and contact lists,
+and passes on "X wants to send you Y" offers. File data never goes through it. Requests to
+it are signed with each device's key; there are no passwords.
+
+## Self-hosting
+
+Run your own coordinator and relay with Docker; see [deploy/README.md](deploy/README.md).
+Point devices at it with `SWARMSHARE_COORDINATOR=https://your-server`.
+
+## Building
+
+Needs a recent stable Rust (edition 2024).
+```sh
+cargo build --release -p swarmshare        # the app
+cargo test --workspace
+cargo run -p swarmshare-server             # a local coordinator on :8080
+```
+Release packages for every platform: `scripts/build-release.sh`.
+
+## Status
+
+Early but working: the desktop app, contacts, offers inbox and resumable single-file
+transfers work on macOS and Linux; the Windows build is new and still being tested. Folders
+and swarm downloads are next. Builds are not yet code-signed by Apple or Microsoft; the installers avoid the
+"unverified app" prompts. Contributions and bug reports are welcome.
+
+## License
+
+[MIT](LICENSE)

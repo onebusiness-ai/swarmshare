@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwarmShare</title>
+<link rel="icon" href="/icons/swarmshare-256.png" type="image/png">
+<style>
+  :root { color-scheme: dark; --bg:#0b0d12; --surface:#141822; --line:#232838; --text:#e9edf5; --muted:#9aa4b6; --accent:#22d3ee; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:56px 24px; }
+  header { display:flex; align-items:center; gap:14px; }
+  header img { width:44px; height:44px; }
+  h1 { margin:0; font-size:28px; }
+  h2 { margin:40px 0 12px; font-size:18px; }
+  p, li { color:var(--muted); }
+  pre { margin:8px 0 0; padding:14px 16px; background:var(--surface); border:1px solid var(--line); border-radius:12px; overflow-x:auto; color:var(--text); }
+  .label { font-size:14px; margin-top:16px; }
+  ul { padding-left:20px; }
+  a { color:var(--accent); }
+  code { font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <header><img src="/icons/swarmshare-256.png" alt=""><h1>SwarmShare</h1></header>
+  <p>Peer-to-peer file sharing between devices that have added each other. This server helps
+  devices find each other and relays traffic when a direct connection isn't possible; files
+  never pass through it unencrypted and are never stored here.</p>
+
+  <h2>Install</h2>
+  <div class="label">macOS &amp; Linux</div>
+  <pre id="sh">curl -fsSL /install.sh | sh</pre>
+  <div class="label">Windows (PowerShell)</div>
+  <pre id="ps">irm /install.ps1 | iex</pre>
+
+  <h2>Releases</h2>
+  <ul id="files"><li>Loading…</li></ul>
+
+  <p>SwarmShare is open source (MIT):
+  <a href="https://github.com/onebusiness-ai/swarmshare">github.com/onebusiness-ai/swarmshare</a></p>
+</main>
+<script>
+  const origin = location.origin;
+  document.getElementById("sh").textContent = `curl -fsSL ${origin}/install.sh | sh`;
+  document.getElementById("ps").textContent = `irm ${origin}/install.ps1 | iex`;
+  fetch("/api/downloads").then(r => r.json()).then(data => {
+    const list = document.getElementById("files");
+    list.textContent = "";
+    const files = (data.files || []).filter(f => f.version === data.latest);
+    if (!files.length) { list.innerHTML = "<li>No releases published yet.</li>"; return; }
+    for (const f of files) {
+      const li = document.createElement("li");
+      const a = document.createElement("a");
+      a.href = f.url; a.textContent = f.name;
+      li.append(a, ` — ${f.os} ${f.arch}${f.variant === "cli" ? " (command line only)" : ""}, sha256 ${f.sha256.slice(0, 16)}…`);
+      list.append(li);
+    }
+  }).catch(() => { document.getElementById("files").innerHTML = "<li>Could not load the release list.</li>"; });
+</script>
+</body>
+</html>

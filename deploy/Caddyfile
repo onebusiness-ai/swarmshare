@@ -1,0 +1,41 @@
+# One public host for everything:
+#   /relay, /ping, /generate_204  -> iroh-relay (end-to-end encrypted traffic, fallback only)
+#   everything else                -> coordinator (landing page, /downloads, /api)
+{
+	email {$ACME_EMAIL}
+}
+
+http://{$PUBLIC_HOST} {
+	# Captive-portal probe used by iroh clients must answer over plain HTTP.
+	handle /generate_204 {
+		reverse_proxy relay:80
+	}
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}
+
+{$PUBLIC_HOST} {
+	@relay path /relay /relay/* /ping /generate_204
+	handle @relay {
+		reverse_proxy https://relay:443 {
+			transport http {
+				tls_server_name {$PUBLIC_HOST}
+			}
+		}
+	}
+
+	# Internal hook used by the relay; never exposed publicly.
+	handle /relay-access {
+		respond 404
+	}
+
+	handle {
+		encode zstd gzip
+		header {
+			Strict-Transport-Security "max-age=31536000"
+			-Server
+		}
+		reverse_proxy coordinator:8080
+	}
+}

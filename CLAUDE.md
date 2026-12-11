@@ -1,0 +1,81 @@
+# swarmshare
+
+Cross-platform (Windows / macOS / Linux) peer-to-peer file sharing, shipped as a single
+standalone executable (desktop app + CLI). Swarm-style transfers (download from many peers
+at once) between devices registered with a self-hosted coordinator. Resumable, chunked,
+BLAKE3-verified. Open source under the MIT license.
+
+## Repositories
+
+- This repo (public, MIT): https://github.com/onebusiness-ai/swarmshare. App, coordinator,
+  installers and generic deployment files. **Nothing private goes here**: no landing page, no
+  host-specific infrastructure, no internal plans.
+- Private companion repo `onebusiness-ai/swarmshare-web` (checked out next to this one as
+  `../swarmshare-web`): the swarmshare.onebusiness.ai landing page (`web/`), brand sources,
+  the production deployment (`deploy/ob/`), and the phased plan with its
+  status tracking and decision log (`docs/plan/`). When a task from the plan is finished, tick
+  it there too.
+
+## Tech stack
+
+- Rust (edition 2024) workspace. Toolchain via rustup (`source ~/.cargo/env` if `cargo` is missing from PATH).
+- Networking: [iroh](https://docs.rs/iroh) 1.x (QUIC, hole punching, relay fallback). Peers are addressed by Ed25519 public key (`EndpointId`).
+- Hashing: BLAKE3. Serialization: postcard (wire) and serde.
+- GUI: eframe/egui (glow renderer). Coordinator: axum + SQLite. Planned: redb (resume state), cargo-dist (packaging).
+- GUI screenshots without a display: `cargo run -p swarmshare --features dev-screenshot` with
+  `SWARMSHARE_DEV_SCREENSHOT=out.png SWARMSHARE_DEV_PAGE=inbox|transfers|contacts|settings`
+  (and `SWARMSHARE_DEV_WAIT`, `SWARMSHARE_DEV_ACCEPT=1`, `SWARMSHARE_DEV_SEND=<file>=<ID>` +
+  `SWARMSHARE_DEV_PRESS=1`) saves the window and exits. Never enabled in release builds.
+
+## Layout
+
+```
+crates/proto   shared wire types: Manifest, ShareId, Ticket, Request/Response, framing
+crates/app     the `swarmshare` binary: egui desktop app (no args) + CLI (subcommands)
+crates/server  the coordinator: downloads, registry, offers, tracker, relay access hook;
+               serves the website from WEB_DIR (or a plain built-in page) and the installers
+deploy/        generic docker-compose for coordinator + iroh-relay (Caddy TLS)
+```
+
+## Commands
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+cargo run -p swarmshare                                   # opens the desktop app (first run sets up the device)
+cargo run -p swarmshare -- id                             # CLI: show the Device ID
+cargo run -p swarmshare -- rename "My laptop"             # optional: change the name contacts see
+cargo run -p swarmshare -- contacts add <DEVICE-ID>       # both sides must add each other
+cargo run -p swarmshare -- send <file>                    # prints a ticket
+cargo run -p swarmshare -- get <ticket> -o <dir>
+# Several devices on one machine: SWARMSHARE_DATA_DIR=/tmp/alice ... ; local coordinator:
+# SWARMSHARE_COORDINATOR=http://127.0.0.1:8099 ; skip contacts in dev: --open (hidden flag)
+BIND=127.0.0.1:8080 DOWNLOADS_DIR=deploy/downloads cargo run -p swarmshare-server   # landing page
+docker compose -f deploy/docker-compose.dev.yml up --build                          # coordinator + dev relay
+```
+
+The default public coordinator is `https://swarmshare.onebusiness.ai` (production deployment
+lives in the private repo). Self-hosting: `deploy/README.md`.
+The installers `crates/server/web/install.sh` (POSIX sh: macOS, Linux incl. BusyBox) and
+`install.ps1` (Windows PowerShell 5.1+) are embedded too and served at `/install.sh`, `/install.ps1`.
+They install per user without admin rights and must verify the SHA-256 from `/api/downloads`.
+They add a launcher (macOS `~/Applications/SwarmShare.app`, Linux app-menu entry, Windows
+Start menu shortcut) using the icons the coordinator serves at `/icons/`. Linux app builds are
+glibc (built on Debian 11 for compatibility); musl builds are command-line only (`variant: cli`).
+
+## Conventions
+
+- Work on feature branches (`feat/...`, `fix/...`) and merge into `main` (`--no-ff`) at
+  milestones. Commit at each meaningful step.
+- Devices only exchange data with **mutual contacts**. Enforce on both sides: the sender checks every
+  connection and request (`Gate`), the receiver refuses tickets from non-contacts.
+- Coordinator requests are signed with the device key (`swarmshare_proto::api::sign_request`); never add
+  password/session auth or any endpoint that lists or searches devices.
+- Everything received from a peer is untrusted: validate manifests and file names
+  (`swarmshare_proto::validate_file_name`), bound all lengths (`MAX_FRAME`, `MAX_CHUNK_SIZE`),
+  and verify every chunk hash before it counts as done.
+- Bump the ALPN suffix (`swarmshare/transfer/N`) and `Manifest::VERSION` on breaking wire changes.
+- Must build and behave identically on Windows, macOS and Linux: no Unix-only APIs without a
+  `cfg(windows)` counterpart.

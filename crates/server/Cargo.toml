@@ -1,0 +1,27 @@
+[package]
+name = "swarmshare-server"
+version = "0.2.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+swarmshare-proto.workspace = true
+axum = "0.8.9"
+getrandom = "0.4.4"
+hex = "0.4.3"
+iroh-base = { workspace = true, features = ["key"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { workspace = true, features = ["full"] }
+tower-http = { version = "0.7.1", features = ["fs", "trace", "set-header"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dev-dependencies]
+data-encoding.workspace = true
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

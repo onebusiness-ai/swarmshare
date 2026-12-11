@@ -1,0 +1,25 @@
+# iroh-relay behind Caddy. Caddy owns the public TLS certificate; the relay reads the
+# same files (cert_mode = "Reloading") for its HTTPS listener and for QUIC address
+# discovery on UDP 7842, which must be reachable directly from the internet.
+enable_relay = true
+http_bind_addr = "[::]:80"
+enable_quic_addr_discovery = true
+relay_urls = ["https://swarmshare.onebusiness.ai/"]
+
+[tls]
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+hostname = "swarmshare.onebusiness.ai"
+cert_mode = "Reloading"
+manual_cert_path = "/caddy-data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/swarmshare.onebusiness.ai/swarmshare.onebusiness.ai.crt"
+manual_key_path = "/caddy-data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/swarmshare.onebusiness.ai/swarmshare.onebusiness.ai.key"
+
+# Only devices the coordinator approves may use the relay.
+[access.http]
+url = "http://coordinator:8080/relay-access"
+
+[limits]
+# Per-client rate limit for relayed traffic; tune to your bandwidth budget.
+[limits.client.rx]
+bytes_per_second = 4194304
+max_burst_bytes = 8388608

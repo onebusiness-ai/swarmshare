@@ -1,0 +1,1383 @@
+//! The desktop app: an egui window over the [`engine`](crate::engine).
+//!
+//! Styled after the landing page: dark surfaces, cyan/violet accents, rounded cards.
+
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::Result;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
+    Stroke, TextStyle, Ui, vec2,
+};
+use iroh::SecretKey;
+use swarmshare_proto::api::{Contact, ContactState};
+
+use crate::{
+    engine::{self, Command, Handle, Snapshot, Status, TransferState},
+    get::{self, Phase},
+};
+
+// Palette, from crates/server/web/index.html.
+const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x12);
+const BG2: Color32 = Color32::from_rgb(0x0f, 0x12, 0x19);
+const SURFACE: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
+const SURFACE_HI: Color32 = Color32::from_rgb(0x1b, 0x21, 0x2f);
+const LINE: Color32 = Color32::from_rgb(0x23, 0x28, 0x38);
+const TEXT: Color32 = Color32::from_rgb(0xe9, 0xed, 0xf5);
+const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb6);
+const FAINT: Color32 = Color32::from_rgb(0x6b, 0x74, 0x86);
+const CYAN: Color32 = Color32::from_rgb(0x22, 0xd3, 0xee);
+const VIOLET: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
+const OK: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
+const WARN: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
+const ERR: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+const ON_ACCENT: Color32 = Color32::from_rgb(0x07, 0x10, 0x18);
+
+/// Whether a window can be shown here (not over SSH or on a headless server).
+pub fn available() -> bool {
+    if std::env::var_os("SWARMSHARE_NO_GUI").is_some() {
+        return false;
+    }
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        return std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    }
+    true
+}
+
+/// Opens the window and runs until it is closed.
+pub fn run(rt: tokio::runtime::Handle, cfg: engine::Config, key: SecretKey) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("SwarmShare")
+            .with_app_id("swarmshare")
+            .with_inner_size([1000.0, 700.0])
+            .with_min_inner_size([780.0, 540.0])
+            .with_icon(egui::IconData {
+                // docs/brand/swarmshare-app-icon.svg rendered to 256x256 RGBA. macOS
+                // gets the version with the standard Dock margin.
+                rgba: if cfg!(target_os = "macos") {
+                    include_bytes!("../assets/icon-256-macos.rgba").to_vec()
+                } else {
+                    include_bytes!("../assets/icon-256.rgba").to_vec()
+                },
+                width: 256,
+                height: 256,
+            }),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "SwarmShare",
+        options,
+        Box::new(move |cc| {
+            apply_theme(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            let engine = engine::start(&rt, cfg, key, Arc::new(move || ctx.request_repaint()));
+            Ok(Box::new(App::new(engine)))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("could not open the SwarmShare window: {e}"))
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|style| {
+        style.text_styles = [
+            (TextStyle::Heading, FontId::proportional(26.0)),
+            (TextStyle::Body, FontId::proportional(15.0)),
+            (TextStyle::Button, FontId::proportional(15.0)),
+            (TextStyle::Small, FontId::proportional(12.5)),
+            (TextStyle::Monospace, FontId::monospace(14.0)),
+        ]
+        .into();
+        style.spacing.item_spacing = vec2(10.0, 10.0);
+        style.spacing.button_padding = vec2(14.0, 7.0);
+        style.spacing.interact_size.y = 32.0;
+
+        let v = &mut style.visuals;
+        v.dark_mode = true;
+        v.panel_fill = BG;
+        v.window_fill = SURFACE;
+        v.extreme_bg_color = BG2;
+        v.faint_bg_color = SURFACE;
+        v.override_text_color = Some(TEXT);
+        v.hyperlink_color = CYAN;
+        v.selection.bg_fill = CYAN.gamma_multiply(0.35);
+        v.selection.stroke = Stroke::new(1.0, CYAN);
+        v.window_stroke = Stroke::new(1.0, LINE);
+        v.window_corner_radius = CornerRadius::same(14);
+        let w = &mut v.widgets;
+        for (state, fill) in [
+            (&mut w.noninteractive, SURFACE),
+            (&mut w.inactive, SURFACE_HI),
+            (&mut w.hovered, Color32::from_rgb(0x24, 0x2b, 0x3d)),
+            (&mut w.active, Color32::from_rgb(0x2b, 0x33, 0x48)),
+            (&mut w.open, SURFACE_HI),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.corner_radius = CornerRadius::same(9);
+        }
+        w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+        w.noninteractive.fg_stroke = Stroke::new(1.0, MUTED);
+        w.inactive.bg_stroke = Stroke::new(1.0, LINE);
+        w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.hovered.bg_stroke = Stroke::new(1.0, CYAN.gamma_multiply(0.6));
+        w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+        w.active.bg_stroke = Stroke::new(1.0, CYAN);
+        w.active.fg_stroke = Stroke::new(1.0, TEXT);
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Send,
+    Inbox,
+    Transfers,
+    Contacts,
+    Settings,
+}
+
+struct App {
+    #[cfg(feature = "dev-screenshot")]
+    shot: dev::Shot,
+    engine: Handle,
+    page: Page,
+    files: Vec<PathBuf>,
+    recipients: BTreeSet<String>,
+    add_contact: String,
+    rename: Option<String>,
+    confirm_remove: Option<String>,
+}
+
+impl App {
+    fn new(engine: Handle) -> Self {
+        Self {
+            #[cfg(feature = "dev-screenshot")]
+            shot: dev::Shot::from_env(),
+            engine,
+            page: dev_page().unwrap_or(Page::Send),
+            files: Vec::new(),
+            recipients: BTreeSet::new(),
+            add_contact: String::new(),
+            rename: None,
+            confirm_remove: None,
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.engine.shutdown(Duration::from_secs(3));
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let snap = self.engine.snapshot();
+
+        // Files dropped anywhere go to the Send page.
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_files(dropped);
+            self.page = Page::Send;
+        }
+        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+
+        egui::Panel::left("nav")
+            .exact_size(236.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(BG2)
+                    .inner_margin(Margin::symmetric(16, 20))
+                    .stroke(Stroke::new(1.0, LINE)),
+            )
+            .show(ui, |ui| self.sidebar(ui, &snap));
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(36, 28)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width().min(820.0));
+                        match self.page {
+                            Page::Send => self.send_page(ui, &snap),
+                            Page::Inbox => self.inbox_page(ui, &snap),
+                            Page::Transfers => self.transfers_page(ui, &snap),
+                            Page::Contacts => self.contacts_page(ui, &snap),
+                            Page::Settings => self.settings_page(ui, &snap),
+                        }
+                        ui.add_space(24.0);
+                    });
+            });
+
+        toasts(ui.ctx(), &snap);
+        if hovering {
+            drop_overlay(ui.ctx());
+        }
+        #[cfg(feature = "dev-screenshot")]
+        {
+            if !self.shot.sent
+                && let Ok(spec) = std::env::var("SWARMSHARE_DEV_SEND")
+                && let Some((path, to)) = spec.split_once('=')
+            {
+                self.shot.sent = true;
+                self.add_files(vec![PathBuf::from(path)]);
+                self.recipients.insert(to.to_owned());
+                if std::env::var_os("SWARMSHARE_DEV_PRESS").is_some() {
+                    self.engine.send(Command::Share {
+                        paths: std::mem::take(&mut self.files),
+                        to: std::mem::take(&mut self.recipients).into_iter().collect(),
+                    });
+                }
+            }
+            if !self.shot.accepted
+                && std::env::var_os("SWARMSHARE_DEV_ACCEPT").is_some()
+                && let Some(o) = snap.offers.first()
+            {
+                self.shot.accepted = true;
+                self.engine.send(Command::Accept(o.id.clone()));
+            }
+            self.shot.tick(ui.ctx());
+        }
+    }
+}
+
+fn dev_page() -> Option<Page> {
+    if !cfg!(feature = "dev-screenshot") {
+        return None;
+    }
+    Some(match std::env::var("SWARMSHARE_DEV_PAGE").ok()?.as_str() {
+        "inbox" => Page::Inbox,
+        "transfers" => Page::Transfers,
+        "contacts" => Page::Contacts,
+        "settings" => Page::Settings,
+        _ => Page::Send,
+    })
+}
+
+#[cfg(feature = "dev-screenshot")]
+mod dev {
+    use std::time::Instant;
+
+    use eframe::egui;
+
+    pub struct Shot {
+        path: Option<String>,
+        started: Instant,
+        requested: bool,
+        pub accepted: bool,
+        pub sent: bool,
+    }
+
+    impl Shot {
+        pub fn from_env() -> Self {
+            Self {
+                path: std::env::var("SWARMSHARE_DEV_SCREENSHOT").ok(),
+                started: Instant::now(),
+                requested: false,
+                accepted: false,
+                sent: false,
+            }
+        }
+
+        pub fn tick(&mut self, ctx: &egui::Context) {
+            let Some(path) = self.path.clone() else {
+                return;
+            };
+            let wait: f32 = std::env::var("SWARMSHARE_DEV_WAIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(6.0);
+            if !self.requested && self.started.elapsed().as_secs_f32() > wait {
+                self.requested = true;
+                let ctx2 = ctx.clone();
+                let callback = egui::ScreenshotCallback::new(move |image| {
+                    let file = std::fs::File::create(&path).expect("create screenshot file");
+                    let mut enc = png::Encoder::new(
+                        std::io::BufWriter::new(file),
+                        image.resolution()[0] as u32,
+                        image.resolution()[1] as u32,
+                    );
+                    enc.set_color(png::ColorType::Rgba);
+                    enc.set_depth(png::BitDepth::Eight);
+                    let mut w = enc.write_header().expect("png header");
+                    w.write_image_data(image.as_raw()).expect("png data");
+                    drop(w);
+                    ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx2.request_repaint();
+                });
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+// ---------- building blocks ----------
+
+fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(14)
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn primary(ui: &mut Ui, text: &str, enabled: bool) -> bool {
+    let (fg, bg) = if enabled {
+        (ON_ACCENT, CYAN)
+    } else {
+        (FAINT, SURFACE_HI)
+    };
+    let button = egui::Button::new(RichText::new(text).color(fg).strong())
+        .fill(bg)
+        .corner_radius(10)
+        .min_size(vec2(110.0, 38.0));
+    ui.add_enabled(enabled, button).clicked()
+}
+
+fn secondary(ui: &mut Ui, text: &str) -> bool {
+    ui.add(
+        egui::Button::new(text)
+            .corner_radius(10)
+            .min_size(vec2(0.0, 34.0)),
+    )
+    .clicked()
+}
+
+fn danger(ui: &mut Ui, text: &str) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(text).color(ERR))
+            .corner_radius(10)
+            .min_size(vec2(0.0, 34.0)),
+    )
+    .clicked()
+}
+
+/// A pill that toggles: a ring that fills with a check mark when selected.
+fn chip(ui: &mut Ui, text: &str, on: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(15.0),
+        if on { TEXT } else { MUTED },
+    );
+    let size = vec2(galley.size().x + 58.0, 40.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    let (fill, stroke) = if on {
+        (CYAN.gamma_multiply(0.14), CYAN)
+    } else if response.hovered() {
+        (SURFACE_HI, CYAN.gamma_multiply(0.5))
+    } else {
+        (SURFACE_HI, LINE)
+    };
+    p.rect(
+        rect,
+        20,
+        fill,
+        Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let dot = rect.left_center() + vec2(22.0, 0.0);
+    if on {
+        p.circle_filled(dot, 9.0, CYAN);
+        p.add(egui::Shape::line(
+            vec![
+                dot + vec2(-4.0, 0.0),
+                dot + vec2(-1.0, 3.5),
+                dot + vec2(4.5, -3.5),
+            ],
+            Stroke::new(2.0, ON_ACCENT),
+        ));
+    } else {
+        p.circle_stroke(dot, 8.5, Stroke::new(1.5, FAINT));
+    }
+    p.galley(
+        rect.left_center() + vec2(40.0, -galley.size().y / 2.0),
+        galley,
+        TEXT,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn page_title(ui: &mut Ui, title: &str, subtitle: &str) {
+    ui.label(RichText::new(title).heading().strong());
+    ui.label(RichText::new(subtitle).color(MUTED));
+    ui.add_space(14.0);
+}
+
+fn section(ui: &mut Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .small()
+            .strong()
+            .color(FAINT),
+    );
+}
+
+fn empty_state(ui: &mut Ui, title: &str, text: &str) {
+    card(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(18.0);
+            ui.label(RichText::new(title).size(17.0).strong());
+            ui.label(RichText::new(text).color(MUTED));
+            ui.add_space(18.0);
+        });
+    });
+}
+
+fn human(bytes: u64) -> String {
+    get::human(bytes as f64)
+}
+
+fn ago(unix: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(unix);
+    match now.saturating_sub(unix) {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
+fn eta(remaining: u64, rate: f64) -> String {
+    if rate < 1.0 {
+        return String::new();
+    }
+    let secs = Duration::from_secs_f64(remaining as f64 / rate).as_secs();
+    match secs {
+        s if s < 60 => format!(" · {s}s left"),
+        s if s < 3600 => format!(" · {}m {}s left", s / 60, s % 60),
+        s => format!(" · {}h {}m left", s / 3600, (s % 3600) / 60),
+    }
+}
+
+fn contact_label(c: &Contact) -> String {
+    c.name.clone().unwrap_or_else(|| c.device_id.clone())
+}
+
+// ---------- sidebar ----------
+
+impl App {
+    fn add_files(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            if !self.files.contains(&p) {
+                self.files.push(p);
+            }
+        }
+    }
+
+    fn nav_item(&mut self, ui: &mut Ui, page: Page, icon: Icon, label: &str, badge: usize) {
+        let selected = self.page == page;
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, 10, SURFACE_HI);
+            painter.rect_filled(
+                egui::Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(3.0, 20.0)),
+                2,
+                CYAN,
+            );
+        } else if response.hovered() {
+            painter.rect_filled(rect, 10, SURFACE);
+        }
+        let color = if selected { TEXT } else { MUTED };
+        paint_icon(
+            painter,
+            egui::Rect::from_center_size(rect.left_center() + vec2(24.0, 0.0), vec2(18.0, 18.0)),
+            icon,
+            if selected { CYAN } else { FAINT },
+        );
+        painter.text(
+            rect.left_center() + vec2(44.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(15.0),
+            color,
+        );
+        if badge > 0 {
+            let center = rect.right_center() - vec2(22.0, 0.0);
+            painter.circle_filled(center, 11.0, VIOLET);
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                badge.to_string(),
+                FontId::proportional(12.0),
+                ON_ACCENT,
+            );
+        }
+        if response.clicked() {
+            self.page = page;
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        egui::Panel::bottom("device")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new())
+            .show(ui, |ui| device_card(ui, snap));
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Logo, 34.0, CYAN);
+            ui.label(RichText::new("SwarmShare").size(20.0).strong());
+        });
+        ui.add_space(22.0);
+
+        let incoming = snap
+            .contacts
+            .iter()
+            .filter(|c| c.state == ContactState::Incoming)
+            .count();
+        let active = snap
+            .transfers
+            .iter()
+            .filter(|t| t.state == TransferState::Running)
+            .count();
+        self.nav_item(ui, Page::Send, Icon::Send, "Send", 0);
+        self.nav_item(ui, Page::Inbox, Icon::Inbox, "Inbox", snap.offers.len());
+        self.nav_item(ui, Page::Transfers, Icon::Transfers, "Transfers", active);
+        self.nav_item(ui, Page::Contacts, Icon::Contacts, "Contacts", incoming);
+        self.nav_item(ui, Page::Settings, Icon::Settings, "Settings", 0);
+    }
+}
+
+fn device_card(ui: &mut Ui, snap: &Snapshot) {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(12)
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("YOUR DEVICE ID")
+                        .small()
+                        .strong()
+                        .color(FAINT),
+                );
+                match &snap.device {
+                    Some(d) => {
+                        ui.label(
+                            RichText::new(&d.device_id)
+                                .font(FontId::monospace(18.0))
+                                .strong()
+                                .color(CYAN),
+                        );
+                        ui.label(RichText::new(&d.name).small().color(MUTED));
+                        if secondary(ui, "Copy ID") {
+                            ui.ctx().copy_text(d.device_id.clone());
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("Setting up…").color(MUTED));
+                    }
+                }
+            });
+        });
+    ui.add_space(8.0);
+    let (dot, text) = match &snap.status {
+        Status::Online => (OK, "Online".to_owned()),
+        Status::Starting => (WARN, "Connecting…".to_owned()),
+        Status::Offline(_) => (ERR, "Offline, retrying".to_owned()),
+    };
+    let status = ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.5, dot);
+        ui.label(RichText::new(text).small().color(MUTED));
+    });
+    if let Status::Offline(e) = &snap.status {
+        status.response.on_hover_text(e);
+    }
+}
+
+// ---------- pages ----------
+
+impl App {
+    fn send_page(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        page_title(
+            ui,
+            "Send files",
+            "Drop files in, pick who gets them, press Send. They download straight from this device.",
+        );
+
+        // Drop zone.
+        let zone = Frame::new()
+            .fill(BG2)
+            .stroke(Stroke::new(1.5, LINE))
+            .corner_radius(16)
+            .inner_margin(Margin::same(26))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    icon(ui, Icon::Send, 34.0, CYAN);
+                    ui.label(RichText::new("Drop files here").size(17.0).strong());
+                    ui.label(RichText::new("or").color(FAINT));
+                    if secondary(ui, "Choose files…")
+                        && let Some(paths) = rfd::FileDialog::new().pick_files()
+                    {
+                        self.add_files(paths);
+                    }
+                });
+            });
+        zone.response.on_hover_cursor(egui::CursorIcon::Copy);
+
+        if !self.files.is_empty() {
+            ui.add_space(6.0);
+            let mut remove = None;
+            for (i, path) in self.files.iter().enumerate() {
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let size = std::fs::metadata(path).map(|m| m.len()).ok();
+                        icon(ui, Icon::File, 18.0, VIOLET);
+                        ui.label(RichText::new(name).strong());
+                        if let Some(size) = size {
+                            ui.label(RichText::new(human(size)).color(FAINT));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                self.files.remove(i);
+            }
+        }
+
+        section(ui, "Send to");
+        let mutual: Vec<&Contact> = snap.mutual_contacts().collect();
+        if mutual.is_empty() {
+            card(ui, |ui| {
+                ui.label(RichText::new("No contacts yet").strong());
+                ui.label(
+                    RichText::new(
+                        "Files only go to people you've added and who added you back. Share your Device ID to get started.",
+                    )
+                    .color(MUTED),
+                );
+                if secondary(ui, "Add a contact") {
+                    self.page = Page::Contacts;
+                }
+            });
+        } else {
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for c in &mutual {
+                        let on = self.recipients.contains(&c.device_id);
+                        if chip(ui, &contact_label(c), on).clicked() {
+                            if !on {
+                                self.recipients.insert(c.device_id.clone());
+                            } else {
+                                self.recipients.remove(&c.device_id);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        // Forget recipients who are no longer contacts.
+        self.recipients
+            .retain(|id| mutual.iter().any(|c| &c.device_id == id));
+
+        ui.add_space(8.0);
+        let ready = !self.files.is_empty() && !self.recipients.is_empty();
+        ui.horizontal(|ui| {
+            if primary(ui, "Send", ready) {
+                self.engine.send(Command::Share {
+                    paths: std::mem::take(&mut self.files),
+                    to: self.recipients.iter().cloned().collect(),
+                });
+                self.recipients.clear();
+                self.page = Page::Send;
+            }
+            if !ready {
+                let hint = if self.files.is_empty() {
+                    "Add a file to send."
+                } else {
+                    "Pick at least one contact."
+                };
+                ui.label(RichText::new(hint).color(FAINT));
+            }
+        });
+
+        if !snap.shares.is_empty() {
+            section(ui, "Sharing now");
+            ui.label(
+                RichText::new("Keep SwarmShare open until your contacts have downloaded.")
+                    .small()
+                    .color(FAINT),
+            );
+            for s in &snap.shares {
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&s.name).strong())
+                                    .on_hover_text(s.path.display().to_string());
+                                if s.size > 0 {
+                                    ui.label(RichText::new(human(s.size)).color(FAINT));
+                                }
+                            });
+                            let to: Vec<String> = s
+                                .recipients
+                                .iter()
+                                .map(|id| snap.contact_name(id))
+                                .collect();
+                            let status = if let Some(e) = &s.error {
+                                RichText::new(e).color(ERR)
+                            } else if s.hashing {
+                                RichText::new("Preparing…").color(WARN)
+                            } else if s.peers > 0 {
+                                RichText::new(format!(
+                                    "Sent {} · {} device{}",
+                                    human(s.served),
+                                    s.peers,
+                                    if s.peers == 1 { "" } else { "s" }
+                                ))
+                                .color(OK)
+                            } else {
+                                RichText::new("Waiting for downloads").color(MUTED)
+                            };
+                            ui.horizontal(|ui| {
+                                if !to.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("To {}", to.join(", "))).color(MUTED),
+                                    );
+                                    ui.label(RichText::new("·").color(FAINT));
+                                }
+                                ui.label(status);
+                            });
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary(ui, "Stop sharing") {
+                                self.engine.send(Command::StopShare(s.key));
+                            }
+                        });
+                    });
+                });
+            }
+        }
+    }
+
+    fn inbox_page(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        page_title(
+            ui,
+            "Inbox",
+            "Files your contacts want to send you. Nothing downloads until you accept.",
+        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Saving to {}", snap.download_dir.display()))
+                    .small()
+                    .color(FAINT),
+            );
+            if ui.small_button("Change…").clicked()
+                && let Some(dir) = rfd::FileDialog::new()
+                    .set_directory(&snap.download_dir)
+                    .pick_folder()
+            {
+                self.engine.send(Command::SetDownloadDir(dir));
+            }
+            if ui.small_button("Refresh").clicked() {
+                self.engine.send(Command::Refresh);
+            }
+        });
+        ui.add_space(6.0);
+        if snap.offers.is_empty() {
+            empty_state(
+                ui,
+                "Nothing waiting",
+                "When a contact sends you a file, it shows up here.",
+            );
+            return;
+        }
+        for o in &snap.offers {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&o.from_name).strong().color(CYAN));
+                            ui.label(RichText::new("wants to send you").color(MUTED));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&o.name).size(17.0).strong());
+                            ui.label(RichText::new(human(o.size)).color(FAINT));
+                        });
+                        ui.label(RichText::new(ago(o.created_at)).small().color(FAINT));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary(ui, "Accept", true) {
+                            self.engine.send(Command::Accept(o.id.clone()));
+                            self.page = Page::Transfers;
+                        }
+                        if secondary(ui, "Decline") {
+                            self.engine.send(Command::Decline(o.id.clone()));
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    fn transfers_page(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        page_title(
+            ui,
+            "Transfers",
+            "Downloads resume by themselves after a dropped connection or a restart.",
+        );
+        if snap.transfers.is_empty() {
+            empty_state(
+                ui,
+                "No transfers yet",
+                "Accept a file in your Inbox and it downloads here.",
+            );
+            return;
+        }
+        for t in &snap.transfers {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&t.name).size(16.0).strong());
+                    ui.label(RichText::new(format!("from {}", t.from)).color(MUTED));
+                });
+                let p = &t.progress;
+                let total = p.total.max(t.size).max(1);
+                let done = if t.state == TransferState::Done {
+                    total
+                } else {
+                    p.done
+                };
+                let fraction = done as f32 / total as f32;
+                let color = match t.state {
+                    TransferState::Done => OK,
+                    TransferState::Failed(_) => ERR,
+                    TransferState::Paused => FAINT,
+                    TransferState::Running => CYAN,
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_height(8.0)
+                        .corner_radius(4)
+                        .fill(color),
+                );
+                let status = match (&t.state, &p.phase) {
+                    (TransferState::Done, _) => RichText::new(match &t.saved_as {
+                        Some(path) => format!("Saved to {}", path.display()),
+                        None => "Done".into(),
+                    })
+                    .color(OK),
+                    (TransferState::Failed(e), _) => RichText::new(e).color(ERR),
+                    (TransferState::Paused, _) => {
+                        RichText::new(format!("Paused · {} of {}", human(done), human(total)))
+                            .color(MUTED)
+                    }
+                    (TransferState::Running, Phase::Connecting) => {
+                        RichText::new(format!("Connecting to {}…", t.from)).color(MUTED)
+                    }
+                    (TransferState::Running, Phase::Checking) => {
+                        RichText::new("Checking what's already downloaded…").color(MUTED)
+                    }
+                    (TransferState::Running, Phase::Retrying { error, wait_secs }) => {
+                        RichText::new(format!(
+                            "Waiting for {} · retrying in {:.0}s ({error})",
+                            t.from, wait_secs
+                        ))
+                        .color(WARN)
+                    }
+                    (TransferState::Running, Phase::Transferring) => RichText::new(format!(
+                        "{} of {} · {}/s{}",
+                        human(done),
+                        human(total),
+                        get::human(p.rate),
+                        eta(total.saturating_sub(done), p.rate)
+                    ))
+                    .color(MUTED),
+                };
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(status.small()).truncate());
+                });
+                ui.horizontal(|ui| match &t.state {
+                    TransferState::Running => {
+                        if secondary(ui, "Pause") {
+                            self.engine.send(Command::Pause(t.id));
+                        }
+                        if danger(ui, "Cancel") {
+                            self.engine.send(Command::Remove(t.id));
+                        }
+                    }
+                    TransferState::Paused | TransferState::Failed(_) => {
+                        if primary(ui, "Resume", true) {
+                            self.engine.send(Command::Resume(t.id));
+                        }
+                        if danger(ui, "Cancel") {
+                            self.engine.send(Command::Remove(t.id));
+                        }
+                    }
+                    TransferState::Done => {
+                        if let Some(path) = &t.saved_as {
+                            if primary(ui, "Open", true) {
+                                let _ = opener::open(path);
+                            }
+                            if secondary(ui, "Show in folder") {
+                                let _ = opener::reveal(path);
+                            }
+                        } else if secondary(ui, "Open folder") {
+                            let _ = opener::open(&t.out_dir);
+                        }
+                        if secondary(ui, "Clear") {
+                            self.engine.send(Command::Remove(t.id));
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    fn contacts_page(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        page_title(
+            ui,
+            "Contacts",
+            "You can exchange files once you've both added each other's Device ID.",
+        );
+        card(ui, |ui| {
+            ui.label(RichText::new("Add a contact").strong());
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.add_contact)
+                        .hint_text("Their Device ID, e.g. K7Q2-9XMA-3FDP")
+                        .font(FontId::monospace(15.0))
+                        .desired_width(300.0)
+                        .margin(Margin::symmetric(10, 8)),
+                );
+                let submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let has = !self.add_contact.trim().is_empty();
+                if (primary(ui, "Add", has) || submit) && has {
+                    self.engine
+                        .send(Command::AddContact(self.add_contact.trim().to_owned()));
+                    self.add_contact.clear();
+                }
+            });
+            if let Some(d) = &snap.device {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Yours is").small().color(FAINT));
+                    ui.label(
+                        RichText::new(&d.device_id)
+                            .font(FontId::monospace(13.0))
+                            .color(CYAN),
+                    );
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(d.device_id.clone());
+                    }
+                });
+            }
+        });
+
+        let group = |state: ContactState| -> Vec<&Contact> {
+            snap.contacts.iter().filter(|c| c.state == state).collect()
+        };
+        let incoming = group(ContactState::Incoming);
+        let mutual = group(ContactState::Mutual);
+        let outgoing = group(ContactState::Outgoing);
+
+        if !incoming.is_empty() {
+            section(ui, "Wants to connect with you");
+            for c in incoming {
+                self.contact_row(ui, c, |this, ui| {
+                    if primary(ui, "Accept", true) {
+                        this.engine.send(Command::AddContact(c.device_id.clone()));
+                    }
+                    if secondary(ui, "Decline") {
+                        this.engine
+                            .send(Command::RemoveContact(c.device_id.clone()));
+                    }
+                });
+            }
+        }
+        section(ui, "Your contacts");
+        if mutual.is_empty() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("No contacts yet. Add someone's Device ID above.").color(MUTED),
+                );
+            });
+        }
+        for c in mutual {
+            self.contact_row(ui, c, |this, ui| {
+                if this.confirm_remove.as_deref() == Some(&c.device_id) {
+                    if danger(ui, "Remove for good") {
+                        this.engine
+                            .send(Command::RemoveContact(c.device_id.clone()));
+                        this.confirm_remove = None;
+                    }
+                    if secondary(ui, "Keep") {
+                        this.confirm_remove = None;
+                    }
+                } else if secondary(ui, "Remove") {
+                    this.confirm_remove = Some(c.device_id.clone());
+                }
+            });
+        }
+        if !outgoing.is_empty() {
+            section(ui, "Waiting for them to add you");
+            for c in outgoing {
+                self.contact_row(ui, c, |this, ui| {
+                    if secondary(ui, "Cancel request") {
+                        this.engine
+                            .send(Command::RemoveContact(c.device_id.clone()));
+                    }
+                });
+            }
+        }
+    }
+
+    fn contact_row(&mut self, ui: &mut Ui, c: &Contact, actions: impl FnOnce(&mut Self, &mut Ui)) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                let initial = contact_label(c)
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                ui.painter().circle_filled(r.center(), 18.0, SURFACE_HI);
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    initial,
+                    FontId::proportional(16.0),
+                    VIOLET,
+                );
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(c.name.as_deref().unwrap_or("Pending")).strong());
+                    ui.label(
+                        RichText::new(&c.device_id)
+                            .font(FontId::monospace(13.0))
+                            .color(FAINT),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(self, ui));
+            });
+        });
+    }
+
+    fn settings_page(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        page_title(
+            ui,
+            "Settings",
+            "How this device appears to your contacts, and where files go.",
+        );
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Device name").strong());
+            ui.label(
+                RichText::new("Shown to your contacts next to your Device ID.")
+                    .small()
+                    .color(FAINT),
+            );
+            let current = snap
+                .device
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_default();
+            let name = self.rename.get_or_insert_with(|| current.clone());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(name)
+                        .desired_width(300.0)
+                        .margin(Margin::symmetric(10, 8)),
+                );
+                let changed = name.trim() != current && !name.trim().is_empty();
+                if primary(ui, "Save", changed && snap.device.is_some()) {
+                    self.engine.send(Command::Rename(name.trim().to_owned()));
+                }
+            });
+        });
+        // Pick up the new name once the coordinator has confirmed it.
+        if let (Some(d), Some(name)) = (&snap.device, &self.rename)
+            && !ui.memory(|m| m.focused().is_some())
+            && name.trim() == d.name
+        {
+            self.rename = None;
+        }
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Download folder").strong());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(snap.download_dir.display().to_string())
+                        .font(FontId::monospace(13.0))
+                        .color(MUTED),
+                );
+            });
+            ui.horizontal(|ui| {
+                if secondary(ui, "Change…")
+                    && let Some(dir) = rfd::FileDialog::new()
+                        .set_directory(&snap.download_dir)
+                        .pick_folder()
+                {
+                    self.engine.send(Command::SetDownloadDir(dir));
+                }
+                if secondary(ui, "Open") {
+                    let _ = opener::open(&snap.download_dir);
+                }
+            });
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("About").strong());
+            egui::Grid::new("about")
+                .num_columns(2)
+                .spacing([24.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Version").color(FAINT));
+                    ui.label(env!("CARGO_PKG_VERSION"));
+                    ui.end_row();
+                    ui.label(RichText::new("Server").color(FAINT));
+                    ui.label(&snap.coordinator);
+                    ui.end_row();
+                    if let Some(d) = &snap.device {
+                        ui.label(RichText::new("Device ID").color(FAINT));
+                        ui.label(RichText::new(&d.device_id).font(FontId::monospace(14.0)));
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+}
+
+// ---------- overlays ----------
+
+fn toasts(ctx: &egui::Context, snap: &Snapshot) {
+    if snap.notices.is_empty() {
+        return;
+    }
+    egui::Area::new(egui::Id::unique("swarmshare-toasts"))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            for n in snap.notices.iter().rev().take(4) {
+                Frame::new()
+                    .fill(SURFACE_HI)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if n.error {
+                            ERR
+                        } else {
+                            CYAN.gamma_multiply(0.5)
+                        },
+                    ))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&n.text).color(if n.error { ERR } else { TEXT }));
+                    });
+            }
+        });
+}
+
+fn drop_overlay(ctx: &egui::Context) {
+    let rect = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("swarmshare-drop"),
+    ));
+    painter.rect_filled(rect, 0, BG.gamma_multiply(0.85));
+    painter.rect_stroke(
+        rect.shrink(16.0),
+        18,
+        Stroke::new(2.0, CYAN),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "Drop to send",
+        FontId::proportional(28.0),
+        TEXT,
+    );
+}
+
+// ---------- icons ----------
+//
+// Drawn with shapes rather than font glyphs: the bundled fonts don't cover these symbols
+// on every platform, and shapes stay crisp at any scale.
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Logo,
+    Send,
+    Inbox,
+    Transfers,
+    Contacts,
+    Settings,
+    File,
+}
+
+fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    paint_icon(ui.painter(), rect, kind, color);
+}
+
+fn paint_icon(p: &egui::Painter, rect: egui::Rect, kind: Icon, color: Color32) {
+    use egui::{Shape, pos2};
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) / 2.0;
+    let w = (r / 6.0).max(1.4);
+    let stroke = Stroke::new(w, color);
+    let at = |x: f32, y: f32| pos2(c.x + x * r, c.y + y * r);
+    let arrow = |p: &egui::Painter, up: bool, x: f32, top: f32, bottom: f32| {
+        let (tip, tail) = if up { (top, bottom) } else { (bottom, top) };
+        let d = if up { 0.38 } else { -0.38 };
+        p.line_segment([at(x, tip), at(x, tail)], stroke);
+        p.line_segment([at(x, tip), at(x - 0.38, tip + d)], stroke);
+        p.line_segment([at(x, tip), at(x + 0.38, tip + d)], stroke);
+    };
+    match kind {
+        Icon::Logo => paint_mark(p, c, r),
+        Icon::Send => {
+            arrow(p, true, 0.0, -0.75, 0.35);
+            p.line_segment([at(-0.8, 0.8), at(0.8, 0.8)], stroke);
+        }
+        Icon::Inbox => {
+            arrow(p, false, 0.0, -0.85, 0.1);
+            p.add(Shape::line(
+                vec![
+                    at(-0.85, 0.2),
+                    at(-0.85, 0.85),
+                    at(0.85, 0.85),
+                    at(0.85, 0.2),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Transfers => {
+            arrow(p, true, -0.4, -0.8, 0.8);
+            arrow(p, false, 0.4, -0.8, 0.8);
+        }
+        Icon::Contacts => {
+            p.circle_stroke(at(0.0, -0.4), 0.38 * r, stroke);
+            p.add(Shape::line(
+                (0..=16)
+                    .map(|i| {
+                        let a = std::f32::consts::PI * (1.0 + i as f32 / 16.0);
+                        pos2(c.x + 0.75 * r * a.cos(), c.y + 0.9 * r + 0.6 * r * a.sin())
+                    })
+                    .collect(),
+                stroke,
+            ));
+        }
+        Icon::Settings => {
+            p.circle_stroke(c, 0.5 * r, stroke);
+            p.circle_filled(c, 0.16 * r, color);
+            for i in 0..8 {
+                let a = std::f32::consts::FRAC_PI_4 * i as f32;
+                let (s, co) = a.sin_cos();
+                p.line_segment(
+                    [
+                        pos2(c.x + 0.6 * r * co, c.y + 0.6 * r * s),
+                        pos2(c.x + 0.92 * r * co, c.y + 0.92 * r * s),
+                    ],
+                    Stroke::new(w * 1.3, color),
+                );
+            }
+        }
+        Icon::File => {
+            p.add(Shape::closed_line(
+                vec![
+                    at(-0.6, -0.85),
+                    at(0.25, -0.85),
+                    at(0.6, -0.5),
+                    at(0.6, 0.85),
+                    at(-0.6, 0.85),
+                ],
+                stroke,
+            ));
+            p.line_segment([at(-0.3, 0.05), at(0.3, 0.05)], stroke);
+            p.line_segment([at(-0.3, 0.4), at(0.3, 0.4)], stroke);
+        }
+    }
+}
+
+/// The SwarmShare mark (docs/brand/swarmshare-mark.svg): OneBusiness-style ring of
+/// outlined arcs around an amber hub, with three peers on the ring linked to the hub.
+/// `radius` is the outer extent in points.
+fn paint_mark(p: &egui::Painter, c: egui::Pos2, radius: f32) {
+    use egui::pos2;
+    const INK: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);
+    const NAVY: Color32 = Color32::from_rgb(0x0e, 0x1a, 0x30);
+    const ARCS: [(f32, f32, Color32); 4] = [
+        (297.0, 328.0, Color32::from_rgb(0x7f, 0xb6, 0x03)),
+        (342.0, 373.0, Color32::from_rgb(0xf6, 0xb4, 0x08)),
+        (57.0, 133.0, Color32::from_rgb(0x04, 0xa1, 0xe8)),
+        (177.0, 253.0, Color32::from_rgb(0xed, 0x50, 0x23)),
+    ];
+    const PEERS: [f32; 3] = [155.0, 275.0, 35.0];
+    // Geometry in the SVG's units (ring radius 127, extent ~156).
+    let k = radius / 156.0;
+    let at = |deg: f32, r: f32| {
+        let (s, co) = deg.to_radians().sin_cos();
+        pos2(c.x + r * k * co, c.y + r * k * s)
+    };
+    let arc = |a0: f32, a1: f32, width: f32, color: Color32| {
+        let steps = ((a1 - a0) / 3.0).ceil().max(2.0) as usize;
+        let pts: Vec<_> = (0..=steps)
+            .map(|i| at(a0 + (a1 - a0) * i as f32 / steps as f32, 127.0))
+            .collect();
+        p.circle_filled(pts[0], width * k / 2.0, color);
+        p.circle_filled(pts[steps], width * k / 2.0, color);
+        p.add(egui::Shape::line(pts, Stroke::new(width * k, color)));
+    };
+    for (a0, a1, _) in ARCS {
+        arc(a0, a1, 54.0, INK);
+    }
+    for (a0, a1, color) in ARCS {
+        arc(a0, a1, 40.0, color);
+    }
+    for a in PEERS {
+        p.line_segment([c, at(a, 127.0)], Stroke::new(26.0 * k, INK));
+        p.circle_filled(at(a, 127.0), 29.0 * k, INK);
+    }
+    for a in PEERS {
+        p.line_segment([c, at(a, 127.0)], Stroke::new(14.0 * k, Color32::WHITE));
+        p.circle_filled(at(a, 127.0), 22.0 * k, Color32::WHITE);
+    }
+    p.circle_filled(c, 50.0 * k, INK);
+    p.circle_filled(c, 44.0 * k, NAVY);
+    p.circle_filled(c, 38.0 * k, Color32::from_rgb(0xf8, 0xbb, 0x48));
+    p.circle_filled(c, 14.0 * k, NAVY);
+}

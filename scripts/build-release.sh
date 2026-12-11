@@ -1,0 +1,64 @@
+#!/bin/sh
+# Builds every release package into dist/<version>/.
+#
+#   scripts/build-release.sh
+#
+# Needs a macOS host (Xcode command line tools, rustup with the x86_64-apple-darwin and
+# aarch64-apple-darwin targets) and Docker. Linux and Windows builds run in the official
+# rust:1-bullseye image: glibc 2.31 keeps the Linux app running on older distributions
+# (Ubuntu 20.04+, Debian 11+).
+set -eu
+cd "$(dirname "$0")/.."
+
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+out="dist/$version"
+mkdir -p "$out"
+
+echo "== macOS universal"
+for t in x86_64-apple-darwin aarch64-apple-darwin; do
+    cargo build --release --locked -p swarmshare --target "$t"
+done
+lipo -create -output target/swarmshare-universal \
+    target/x86_64-apple-darwin/release/swarmshare target/aarch64-apple-darwin/release/swarmshare
+
+echo "== Linux and Windows (Docker)"
+docker run --rm -v "$PWD":/io -v swarmshare-cargo-registry:/usr/local/cargo/registry -w /io \
+    -e CARGO_TARGET_DIR=/io/target/docker-bullseye \
+    -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    -e CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    -e CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+    rust:1-bullseye sh -ec '
+        apt-get update -qq
+        apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-mingw-w64-x86-64 >/dev/null
+        rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
+        for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu; do
+            cargo build --release --locked -p swarmshare --target "$t"
+        done'
+
+echo "== Linux command-line build (static musl; links on Debian 12, not 11)"
+docker run --rm -v "$PWD":/io -v swarmshare-cargo-registry:/usr/local/cargo/registry -w /io \
+    -e CARGO_TARGET_DIR=/io/target/docker \
+    rust:1-bookworm sh -ec '
+        apt-get update -qq
+        apt-get install -y -qq musl-tools >/dev/null
+        rustup target add x86_64-unknown-linux-musl
+        cargo build --release --locked -p swarmshare --target x86_64-unknown-linux-musl'
+
+package() { # package <binary> <target>
+    stage="$(mktemp -d)"
+    cp "$1" "$stage/swarmshare"
+    chmod 755 "$stage/swarmshare"
+    xattr -c "$stage/swarmshare" 2>/dev/null || true
+    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --uid 0 --gid 0 \
+        -C "$stage" -czf "$out/swarmshare-$version-$2.tar.gz" swarmshare
+    rm -rf "$stage"
+}
+d=target/docker-bullseye
+package target/swarmshare-universal universal-apple-darwin
+package "$d/x86_64-unknown-linux-gnu/release/swarmshare" x86_64-unknown-linux-gnu
+package "$d/aarch64-unknown-linux-gnu/release/swarmshare" aarch64-unknown-linux-gnu
+package target/docker/x86_64-unknown-linux-musl/release/swarmshare x86_64-unknown-linux-musl
+cp "$d/x86_64-pc-windows-gnu/release/swarmshare.exe" "$out/swarmshare-$version-x86_64-pc-windows-gnu.exe"
+chmod 644 "$out"/*
+xattr -c "$out"/* 2>/dev/null || true
+(cd "$out" && shasum -a 256 ./*)
