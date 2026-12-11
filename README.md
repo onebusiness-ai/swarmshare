@@ -35,6 +35,10 @@ Open SwarmShare, copy your Device ID and send it to a friend; add theirs under *
 Then drop files on the **Send** page and tick who gets them. They see the file in their
 **Inbox** and accept it; it downloads straight from your device.
 
+SwarmShare downloads new versions by itself and asks you to restart; turn that off under
+**Settings**. Only releases signed with the project's release key are installed, and copies
+you build yourself are never replaced.
+
 Give contacts your own names, and put them in groups to send to everyone at once. Names and
 groups stay on your device.
 
