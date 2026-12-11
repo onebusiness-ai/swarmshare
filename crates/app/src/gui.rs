@@ -2,6 +2,8 @@
 //!
 //! Styled after the landing page: dark surfaces, cyan/violet accents, rounded cards.
 
+mod screen;
+
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -179,6 +181,7 @@ struct App {
     restart: Arc<AtomicBool>,
     /// The update version whose banner was closed.
     update_later: Option<String>,
+    screen: screen::ScreenUi,
 }
 
 impl App {
@@ -199,6 +202,7 @@ impl App {
             confirm_remove: None,
             restart,
             update_later: None,
+            screen: screen::ScreenUi::default(),
         }
     }
 }
@@ -244,6 +248,7 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(36, 28)),
             )
             .show(ui, |ui| {
+                self.screen_banner(ui, &snap);
                 self.update_banner(ui, &snap);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -260,6 +265,7 @@ impl eframe::App for App {
                     });
             });
 
+        self.screen_windows(ui.ctx(), &snap);
         toasts(ui.ctx(), &snap);
         if hovering {
             drop_overlay(ui.ctx());
@@ -290,6 +296,7 @@ impl eframe::App for App {
             if std::env::var_os("SWARMSHARE_DEV_RESTART").is_some() && snap.update.ready.is_some() {
                 self.restart_into_update(ui.ctx());
             }
+            self.dev_screen(ui.ctx());
             self.shot.tick(ui.ctx());
         }
     }
@@ -327,6 +334,9 @@ mod dev {
     use eframe::egui;
 
     pub struct Shot {
+        pub shared: bool,
+        pub asked: bool,
+        pub typed: bool,
         path: Option<String>,
         started: Instant,
         requested: bool,
@@ -337,6 +347,9 @@ mod dev {
     impl Shot {
         pub fn from_env() -> Self {
             Self {
+                shared: false,
+                asked: false,
+                typed: false,
                 path: std::env::var("SWARMSHARE_DEV_SCREENSHOT").ok(),
                 started: Instant::now(),
                 requested: false,
@@ -1184,6 +1197,7 @@ impl App {
                         this.confirm_remove = Some(c.device_id.clone());
                     }
                     this.rename_button(ui, snap, c);
+                    this.share_screen_button(ui, c);
                 }
             });
         }

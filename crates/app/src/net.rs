@@ -58,6 +58,11 @@ pub async fn bind(key: SecretKey, relay: Option<RelayUrl>) -> Result<Endpoint> {
     if let Some(url) = relay {
         builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([url])));
     }
+    // Developer tool: behave like a device whose network allows no direct connections.
+    #[cfg(feature = "dev-screenshot")]
+    if std::env::var_os("SWARMSHARE_DEV_RELAY_ONLY").is_some() {
+        builder = builder.clear_ip_transports();
+    }
     let endpoint = builder.bind().await.context("failed to bind endpoint")?;
     Ok(endpoint)
 }
