@@ -34,10 +34,17 @@ docker run --rm -v "$PWD":/io -v swarmshare-cargo-registry:/usr/local/cargo/regi
     -e CARGO_TARGET_DIR=/io/target/docker-bullseye -e SWARMSHARE_UPDATE_KEY \
     -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     -e CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    -e CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+    -e CXXSTDLIB=static=stdc++ \
     -e CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
     rust:1-bullseye sh -ec '
-        apt-get update -qq
-        apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-mingw-w64-x86-64 >/dev/null
+        apt-get -o Acquire::Retries=5 update -qq
+        apt-get -o Acquire::Retries=5 install -y -qq g++ g++-aarch64-linux-gnu libc6-dev-arm64-cross g++-mingw-w64-x86-64 >/dev/null
+        # The C++ library (for the video codec) is built in: servers and Windows lack it.
+        lib() { echo "-L native=$(dirname "$($1 -print-file-name=libstdc++.a)")"; }
+        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$(lib x86_64-linux-gnu-g++)"
+        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$(lib aarch64-linux-gnu-g++)"
+        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="$(lib x86_64-w64-mingw32-g++) -C link-arg=-static -C link-arg=-lmingw32"
         rustup target add aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
         for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu; do
             cargo build --release --locked -p swarmshare --target "$t"
@@ -47,10 +54,10 @@ echo "== Linux command-line build (static musl; links on Debian 12, not 11)"
 docker run --rm -v "$PWD":/io -v swarmshare-cargo-registry:/usr/local/cargo/registry -w /io \
     -e CARGO_TARGET_DIR=/io/target/docker -e SWARMSHARE_UPDATE_KEY \
     rust:1-bookworm sh -ec '
-        apt-get update -qq
-        apt-get install -y -qq musl-tools >/dev/null
+        apt-get -o Acquire::Retries=5 update -qq
+        apt-get -o Acquire::Retries=5 install -y -qq musl-tools >/dev/null
         rustup target add x86_64-unknown-linux-musl
-        cargo build --release --locked -p swarmshare --target x86_64-unknown-linux-musl'
+        cargo build --release --locked -p swarmshare --target x86_64-unknown-linux-musl --no-default-features'
 
 package() { # package <binary> <target>
     stage="$(mktemp -d)"

@@ -1,5 +1,11 @@
 //! Capturing the screen, and turning pictures into H.264 and back.
 
+// Linux only watches for now, so the sharing half is unused there.
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(dead_code, unused_imports)
+)]
+
 use std::{
     sync::{
         Arc,
@@ -59,8 +65,43 @@ pub struct Switches {
 }
 
 /// Whether this build can share this computer's screen.
-pub const fn can_share() -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows")) || cfg!(feature = "dev-screenshot")
+pub fn can_share() -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::can_record();
+    #[cfg(not(target_os = "macos"))]
+    return cfg!(target_os = "windows") || cfg!(feature = "dev-screenshot");
+}
+
+/// Screen recording needs macOS 12.3, but SwarmShare must still open on older ones: the
+/// recording framework is linked weakly (see build.rs) and functions are looked up by name.
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::{CStr, c_char, c_void};
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+    }
+
+    /// RTLD_DEFAULT: anything this program has loaded.
+    const ANYWHERE: *mut c_void = -2isize as *mut c_void;
+
+    fn answer(name: &CStr) -> bool {
+        // SAFETY: the two functions looked up here take nothing and return a bool.
+        unsafe {
+            let f = dlsym(ANYWHERE, name.as_ptr());
+            !f.is_null() && std::mem::transmute::<*mut c_void, extern "C" fn() -> bool>(f)()
+        }
+    }
+
+    pub fn can_record() -> bool {
+        // SAFETY: looks a class up by name; null if it doesn't exist.
+        !unsafe { objc_getClass(c"SCStream".as_ptr()) }.is_null()
+    }
+
+    pub fn ask() -> bool {
+        answer(c"CGPreflightScreenCaptureAccess") || answer(c"CGRequestScreenCaptureAccess")
+    }
 }
 
 // ---------- encoding ----------
@@ -271,14 +312,7 @@ pub fn allowed() -> bool {
         return true;
     }
     #[cfg(target_os = "macos")]
-    {
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            safe fn CGPreflightScreenCaptureAccess() -> bool;
-            safe fn CGRequestScreenCaptureAccess() -> bool;
-        }
-        CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
-    }
+    return mac::can_record() && mac::ask();
     #[cfg(not(target_os = "macos"))]
     true
 }

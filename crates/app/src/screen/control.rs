@@ -43,7 +43,7 @@ impl Control {
     }
 
     /// Blocks while the system is asked; call off the async threads.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(all(feature = "screen", any(target_os = "macos", target_os = "windows")))]
     pub fn start() -> Result<Self> {
         #[cfg(feature = "dev-screenshot")]
         if std::env::var_os("SWARMSHARE_DEV_TEST_SCREEN").is_some() {
@@ -79,7 +79,7 @@ impl Control {
         Ok(Self { inputs, stop })
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(all(feature = "screen", any(target_os = "macos", target_os = "windows"))))]
     pub fn start() -> Result<Self> {
         #[cfg(feature = "dev-screenshot")]
         if std::env::var_os("SWARMSHARE_DEV_TEST_SCREEN").is_some() {
@@ -89,7 +89,7 @@ impl Control {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(all(feature = "screen", any(target_os = "macos", target_os = "windows")))]
 mod real {
     use anyhow::{Result, anyhow};
     use enigo::{

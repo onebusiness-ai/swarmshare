@@ -13,6 +13,10 @@ fn main() {
         target = "universal-apple-darwin".into();
     }
     println!("cargo:rustc-env=SWARMSHARE_TARGET={target}");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // Only macOS 12.3+ has it; without this the app wouldn't even start on older ones.
+        println!("cargo:rustc-link-arg-bins=-Wl,-weak_framework,ScreenCaptureKit");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

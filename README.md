@@ -13,6 +13,9 @@ connection drops, it picks up exactly where it left off.
   counts. Downloads survive restarts and network changes.
 - **Fast.** Chunks download over parallel streams. Swarm downloads (from every contact who
   already has a file, at once) are on the roadmap.
+- **Screen sharing.** Show your screen to a contact, and let them control it if you allow it. The
+  picture only ever travels directly between the two devices. Share from macOS 12.3+ or Windows;
+  watch from anywhere.
 - **One program.** `swarmshare` opens the desktop app; `swarmshare <command>` is the CLI.
 
 ## Install

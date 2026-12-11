@@ -5,6 +5,7 @@
 //! picture data is thrown away and nothing more is sent until it is back.
 
 mod control;
+#[cfg_attr(not(feature = "screen"), path = "novideo.rs")]
 mod video;
 
 use std::{
@@ -749,7 +750,7 @@ fn watch_direct(conn: &Connection) -> watch::Receiver<bool> {
     rx
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "screen"))]
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
