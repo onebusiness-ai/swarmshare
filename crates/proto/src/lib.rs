@@ -7,6 +7,7 @@
 //! The [`api`] module holds the coordinator's HTTP API types and request signing.
 
 pub mod api;
+pub mod folder;
 pub mod release;
 
 use std::{fmt, str::FromStr};
@@ -81,19 +82,41 @@ impl fmt::Debug for ShareId {
     }
 }
 
-/// Describes one shared file and the BLAKE3 hash of each of its chunks.
+/// Describes one shared file or folder and the BLAKE3 hash of each of its chunks.
+///
+/// `version` tells them apart: [`Manifest::VERSION`] is a file, which every release can
+/// receive, and [`Manifest::FOLDER_VERSION`] a folder (since 0.5), which older releases
+/// refuse cleanly. See [`folder`] for what is different.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u16,
-    /// File name only, no directories. Validated with [`Manifest::validate`].
+    /// File or folder name only, no directories. Validated with [`Manifest::validate`].
     pub name: String,
     pub size: u64,
     pub chunk_size: u32,
+    /// The chunks of the data. Folders have one more: the encoded
+    /// [`FileList`](folder::FileList), whose length isn't part of `size`.
     pub chunks: Vec<Hash>,
 }
 
 impl Manifest {
     pub const VERSION: u16 = 1;
+    pub const FOLDER_VERSION: u16 = 2;
+
+    pub fn is_folder(&self) -> bool {
+        self.version == Self::FOLDER_VERSION
+    }
+
+    /// The hashes of the data chunks, leaving out a folder's file list.
+    pub fn data_chunks(&self) -> &[Hash] {
+        &self.chunks[..Self::chunk_count(self.size, self.chunk_size) as usize]
+    }
+
+    /// Index and hash of a folder's file list.
+    pub fn list_chunk(&self) -> Option<(u64, Hash)> {
+        let hash = *self.chunks.last().filter(|_| self.is_folder())?;
+        Some((self.chunks.len() as u64 - 1, hash))
+    }
 
     pub fn id(&self) -> ShareId {
         ShareId(*blake3::hash(&self.encode()).as_bytes())
@@ -116,9 +139,8 @@ impl Manifest {
     /// Rejects manifests that are inconsistent or would be unsafe to write to disk.
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.version == Self::VERSION,
-            "unsupported manifest version {}",
-            self.version
+            self.version == Self::VERSION || self.is_folder(),
+            "it was sent by a newer version of SwarmShare; update to receive it"
         );
         ensure!(
             self.chunk_size > 0 && self.chunk_size <= MAX_CHUNK_SIZE,
@@ -126,7 +148,8 @@ impl Manifest {
             self.chunk_size
         );
         ensure!(
-            self.chunks.len() as u64 == Self::chunk_count(self.size, self.chunk_size),
+            self.chunks.len() as u64
+                == Self::chunk_count(self.size, self.chunk_size) + u64::from(self.is_folder()),
             "chunk count does not match file size"
         );
         validate_file_name(&self.name)
@@ -257,6 +280,20 @@ mod tests {
         let mut other = m.clone();
         other.chunks[0] = [9; 32];
         assert_ne!(m.id(), other.id());
+    }
+
+    #[test]
+    fn folder_manifests_end_with_the_file_list() {
+        let mut m = sample_manifest();
+        assert_eq!(m.list_chunk(), None);
+        m.version = Manifest::FOLDER_VERSION;
+        assert!(m.validate().is_err(), "file list missing");
+        m.chunks.push([4; 32]);
+        m.validate().unwrap();
+        assert_eq!(m.data_chunks().len(), 3);
+        assert_eq!(m.list_chunk(), Some((3, [4; 32])));
+        m.version = 3;
+        assert!(m.validate().is_err());
     }
 
     #[test]

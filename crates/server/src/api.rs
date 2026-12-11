@@ -419,6 +419,7 @@ async fn send_offer(
                     ticket: &req.ticket,
                     name: &req.name,
                     size: req.size,
+                    files: req.files,
                 },
             )
         })

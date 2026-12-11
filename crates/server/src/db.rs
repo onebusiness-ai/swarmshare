@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS offers (
     name       TEXT NOT NULL,
     size       INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
+    files      INTEGER,
     UNIQUE (sender, recipient, share)
 );
 CREATE INDEX IF NOT EXISTS offers_by_recipient ON offers(recipient);
@@ -94,6 +95,10 @@ impl Db {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        // Added in 0.5; databases from before don't have it.
+        if !conn.column_exists(None, "offers", "files")? {
+            conn.execute("ALTER TABLE offers ADD COLUMN files INTEGER", [])?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -333,6 +338,7 @@ pub struct NewOffer<'a> {
     pub ticket: &'a str,
     pub name: &'a str,
     pub size: u64,
+    pub files: Option<u32>,
 }
 
 /// Delivers an offer to each recipient that is a mutual contact of `me`. Re-offering the
@@ -363,11 +369,11 @@ pub fn send_offer(
             continue;
         };
         tx.execute(
-            "INSERT INTO offers (id, sender, recipient, share, ticket, name, size, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO offers (id, sender, recipient, share, ticket, name, size, created_at, files)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(sender, recipient, share) DO UPDATE SET
                 ticket = excluded.ticket, name = excluded.name, size = excluded.size,
-                created_at = excluded.created_at",
+                created_at = excluded.created_at, files = excluded.files",
             params![
                 random_offer_id(),
                 me_s,
@@ -376,7 +382,8 @@ pub fn send_offer(
                 offer.ticket,
                 offer.name,
                 offer.size as i64,
-                ts
+                ts,
+                offer.files
             ],
         )?;
         delivered.push(device_id.clone());
@@ -388,7 +395,7 @@ pub fn send_offer(
 /// Unexpired offers to `me` from devices that are still mutual contacts, newest first.
 pub fn list_offers(conn: &Connection, me: &PublicKey) -> Result<Vec<Offer>> {
     let mut stmt = conn.prepare(
-        "SELECT o.id, d.device_id, d.name, o.ticket, o.name, o.size, o.created_at
+        "SELECT o.id, d.device_id, d.name, o.ticket, o.name, o.size, o.created_at, o.files
          FROM offers o JOIN devices d ON d.endpoint_id = o.sender
          WHERE o.recipient = ?1 AND o.created_at >= ?2 AND d.disabled = 0
            AND EXISTS(SELECT 1 FROM contacts WHERE owner = ?1 AND target = o.sender)
@@ -406,6 +413,7 @@ pub fn list_offers(conn: &Connection, me: &PublicKey) -> Result<Vec<Offer>> {
             name: r.get(4)?,
             size: r.get::<_, i64>(5)? as u64,
             created_at: r.get::<_, i64>(6)? as u64,
+            files: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -504,6 +512,22 @@ mod tests {
         // Adding someone again doesn't reset the date.
         add_contact(&mut conn, &a.endpoint_id, &b.device_id).unwrap();
         assert_eq!(date(&conn, &a), Some(200));
+    }
+
+    #[test]
+    fn old_databases_are_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&SCHEMA.replace("    files      INTEGER,\n", ""))
+            .unwrap();
+        assert!(!conn.column_exists(None, "offers", "files").unwrap());
+        drop(conn);
+        for _ in 0..2 {
+            let db = Db::open(&path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            assert!(conn.column_exists(None, "offers", "files").unwrap());
+        }
     }
 
     #[test]
