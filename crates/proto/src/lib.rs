@@ -9,6 +9,7 @@
 pub mod api;
 pub mod folder;
 pub mod release;
+pub mod screen;
 
 use std::{fmt, str::FromStr};
 

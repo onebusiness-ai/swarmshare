@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use iroh::{Endpoint, RelayUrl, SecretKey, protocol::Router};
+use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey, protocol::Router};
 use serde::{Deserialize, Serialize};
 use swarmshare_proto::{
     ALPN, Ticket,
@@ -30,7 +30,9 @@ use tracing::{debug, warn};
 use crate::{
     book::Book,
     coordinator::{self, Coordinator, Gate, Registration},
-    get, net, send, update,
+    get, net,
+    screen::{self, Screen},
+    send, update,
 };
 
 const POLL_EVERY: Duration = Duration::from_secs(10);
@@ -184,6 +186,8 @@ pub enum Command {
     SetDownloadDir(PathBuf),
     SetAutoUpdate(bool),
     CheckForUpdate,
+    /// Invite a contact (Device ID) to watch this screen.
+    ShareScreen(String),
     Refresh,
 }
 
@@ -196,6 +200,8 @@ pub struct Handle {
     snapshot: Arc<Mutex<Snapshot>>,
     tx: mpsc::UnboundedSender<Command>,
     shutdown: mpsc::UnboundedSender<Shutdown>,
+    /// Screen sharing, which the window talks to directly to stay responsive.
+    pub screen: Screen,
 }
 
 impl Handle {
@@ -231,13 +237,26 @@ pub fn start(
     }));
     let (tx, rx) = mpsc::unbounded_channel();
     let (shutdown, shutdown_rx) = mpsc::unbounded_channel();
+    let gate = Gate::contacts([]);
+    let (events, event_rx) = mpsc::unbounded_channel();
+    let notices = events.clone();
+    let screen = Screen::new(gate.clone(), repaint.clone(), move |text, error| {
+        let _ = notices.send(Event::Notice(text, error));
+    });
     let handle = Handle {
         snapshot: snapshot.clone(),
         tx,
         shutdown,
+        screen: screen.clone(),
     };
+    let inputs = Inputs {
+        commands: rx,
+        shutdown: shutdown_rx,
+        events: event_rx,
+    };
+    let engine = Engine::new(cfg, key, &saved, snapshot, repaint, events, gate, screen);
     rt.spawn(async move {
-        run(cfg, key, saved, snapshot, rx, shutdown_rx, repaint).await;
+        run(engine, saved, inputs).await;
     });
     handle
 }
@@ -300,6 +319,7 @@ impl Saved {
 // ---------- the engine task ----------
 
 enum Event {
+    Notice(String, bool),
     Registered(Result<Registration>),
     ShareReady(u64, Result<Arc<send::Share>>),
     Offered(String, Result<swarmshare_proto::api::SendOfferResponse>),
@@ -336,6 +356,7 @@ struct Net {
     coord: Coordinator,
     endpoint: Endpoint,
     provider: send::Provider,
+    relay: Option<RelayUrl>,
     router: Router,
 }
 
@@ -346,6 +367,7 @@ struct Engine {
     repaint: Arc<dyn Fn() + Send + Sync>,
     events: mpsc::UnboundedSender<Event>,
     gate: Gate,
+    screen: Screen,
     reg: Option<Registration>,
     net: Option<Net>,
     download_dir: PathBuf,
@@ -366,44 +388,18 @@ struct Engine {
     update: UpdateView,
 }
 
-async fn run(
-    cfg: Config,
-    key: SecretKey,
-    saved: Saved,
-    snapshot: Arc<Mutex<Snapshot>>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    mut shutdown: mpsc::UnboundedReceiver<Shutdown>,
-    repaint: Arc<dyn Fn() + Send + Sync>,
-) {
-    let (events, mut event_rx) = mpsc::unbounded_channel();
-    let next_key = saved.transfers.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-    let mut engine = Engine {
-        cfg,
-        key,
-        snapshot,
-        repaint,
-        events,
-        gate: Gate::contacts([]),
-        reg: None,
-        net: None,
-        download_dir: saved.download_dir.clone(),
-        shares: Vec::new(),
-        transfers: Vec::new(),
-        contacts: Vec::new(),
-        book: Book::default(),
-        offers: Vec::new(),
-        handled_offers: HashSet::new(),
-        seen_offers: HashSet::new(),
-        notices: Vec::new(),
-        status: Status::Starting,
-        next_key,
-        pending: Vec::new(),
-        polling: false,
-        update: UpdateView {
-            auto: saved.auto_update,
-            ..UpdateView::default()
-        },
-    };
+struct Inputs {
+    commands: mpsc::UnboundedReceiver<Command>,
+    shutdown: mpsc::UnboundedReceiver<Shutdown>,
+    events: mpsc::UnboundedReceiver<Event>,
+}
+
+async fn run(mut engine: Engine, saved: Saved, inputs: Inputs) {
+    let Inputs {
+        mut commands,
+        mut shutdown,
+        events: mut event_rx,
+    } = inputs;
     match Book::load(&engine.cfg.data_dir) {
         Ok(book) => engine.book = book,
         Err(e) => engine.notice(format!("Can't load names and groups: {e:#}"), true),
@@ -423,6 +419,7 @@ async fn run(
         tokio::select! {
             Some(Shutdown(done)) = shutdown.recv() => {
                 engine.save();
+                engine.screen.act(screen::Action::Stop);
                 for t in &mut engine.transfers {
                     if let Some(task) = t.task.take() {
                         task.abort();
@@ -457,6 +454,47 @@ fn offer_sender(book: &Book, contacts: &[Contact], o: &Offer) -> String {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        cfg: Config,
+        key: SecretKey,
+        saved: &Saved,
+        snapshot: Arc<Mutex<Snapshot>>,
+        repaint: Arc<dyn Fn() + Send + Sync>,
+        events: mpsc::UnboundedSender<Event>,
+        gate: Gate,
+        screen: Screen,
+    ) -> Self {
+        Engine {
+            cfg,
+            key,
+            snapshot,
+            repaint,
+            events,
+            gate,
+            screen,
+            reg: None,
+            net: None,
+            download_dir: saved.download_dir.clone(),
+            shares: Vec::new(),
+            transfers: Vec::new(),
+            contacts: Vec::new(),
+            book: Book::default(),
+            offers: Vec::new(),
+            handled_offers: HashSet::new(),
+            seen_offers: HashSet::new(),
+            notices: Vec::new(),
+            status: Status::Starting,
+            next_key: saved.transfers.iter().map(|t| t.id).max().unwrap_or(0) + 1,
+            pending: Vec::new(),
+            polling: false,
+            update: UpdateView {
+                auto: saved.auto_update,
+                ..UpdateView::default()
+            },
+        }
+    }
+
     fn notice(&mut self, text: impl Into<String>, error: bool) {
         self.notices.push(Notice {
             text: text.into(),
@@ -562,15 +600,17 @@ impl Engine {
                 })
                 .transpose()?,
         };
-        let endpoint = net::bind(self.key.clone(), relay).await?;
+        let endpoint = net::bind(self.key.clone(), relay.clone()).await?;
         let provider = send::Provider::new(self.gate.clone());
         let router = Router::builder(endpoint.clone())
             .accept(ALPN, provider.clone())
+            .accept(screen::ALPN, self.screen.clone())
             .spawn();
         self.net = Some(Net {
             coord,
             endpoint,
             provider,
+            relay,
             router,
         });
         self.reg = Some(reg);
@@ -766,8 +806,26 @@ impl Engine {
                 }
             }
             Command::CheckForUpdate => self.check_for_update(true),
+            Command::ShareScreen(device_id) => self.share_screen(&device_id),
             Command::Refresh => self.poll(),
         }
+    }
+
+    fn share_screen(&mut self, device_id: &str) {
+        let peer = self
+            .contacts
+            .iter()
+            .find(|c| c.device_id == device_id && c.state == ContactState::Mutual)
+            .and_then(|c| c.endpoint_id);
+        let (Some(peer), Some(net)) = (peer, &self.net) else {
+            return;
+        };
+        let mut to = EndpointAddr::new(peer);
+        if let Some(relay) = &net.relay {
+            to = to.with_relay_url(relay.clone());
+        }
+        let (screen, endpoint) = (self.screen.clone(), net.endpoint.clone());
+        tokio::spawn(async move { screen.share(endpoint, to).await });
     }
 
     fn coord(&self) -> Coordinator {
@@ -926,6 +984,7 @@ impl Engine {
 
     async fn event(&mut self, ev: Event) {
         match ev {
+            Event::Notice(text, error) => self.notice(text, error),
             Event::Registered(Ok(reg)) => {
                 if self.reg.is_none()
                     && let Err(e) = self.go_online(reg).await

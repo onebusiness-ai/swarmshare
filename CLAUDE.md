@@ -89,6 +89,11 @@ Publish packages first and `release.json` last.
 - Folders (`crates/proto/src/folder.rs`) are one chunked stream plus a file list sent as an extra chunk
   (`Manifest::FOLDER_VERSION`). Single files keep `Manifest::VERSION`, which 0.2+ apps can receive.
   Never follow links when sending, and never open a path from a list before `FileList::validate`.
+- Screen sharing (`crates/app/src/screen/`, wire types in `crates/proto/src/screen.rs`): the picture may
+  **never** use the relay. Only send while the selected path is direct, and drop queued data when it
+  isn't. Control needs the sharer's explicit OK each time, and the on-top bar must stay visible.
+  Test with `SWARMSHARE_DEV_TEST_SCREEN=1` (dev-screenshot builds): a test picture, and input is
+  printed instead of performed. Never let a test click or type on a real desktop.
 - Bump the ALPN suffix (`swarmshare/transfer/N`) and `Manifest::VERSION` on breaking wire changes.
 - Must build and behave identically on Windows, macOS and Linux: no Unix-only APIs without a
   `cfg(windows)` counterpart.

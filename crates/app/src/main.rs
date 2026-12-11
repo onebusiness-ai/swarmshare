@@ -13,6 +13,7 @@ mod fileio;
 mod get;
 mod gui;
 mod net;
+mod screen;
 mod send;
 mod update;
 
@@ -684,20 +685,17 @@ fn print_contacts(contacts: &swarmshare_proto::api::ContactsResponse, book: &Boo
     }
 }
 
+/// Devices for tests: on this computer only, without relay or discovery.
 #[cfg(test)]
-mod tests {
-    use std::io::Write;
-
+mod test_util {
     use iroh::{Endpoint, EndpointAddr, TransportAddr, endpoint::presets};
 
-    use super::*;
-
     /// Binds a local-only endpoint (no relay, no discovery) for tests.
-    async fn local_endpoint() -> Endpoint {
+    pub async fn local_endpoint() -> Endpoint {
         Endpoint::builder(presets::Minimal).bind().await.unwrap()
     }
 
-    fn local_addr(ep: &Endpoint) -> EndpointAddr {
+    pub fn local_addr(ep: &Endpoint) -> EndpointAddr {
         let addrs = ep.bound_sockets().into_iter().map(|mut s| {
             if s.ip().is_unspecified() {
                 s.set_ip(if s.is_ipv4() {
@@ -710,6 +708,15 @@ mod tests {
         });
         EndpointAddr::from_parts(ep.id(), addrs)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    use crate::test_util::{local_addr, local_endpoint};
 
     fn write_random_file(path: &std::path::Path, len: usize) -> Vec<u8> {
         let mut x: u64 = 0x9E3779B97F4A7C15;

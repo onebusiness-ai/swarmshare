@@ -28,9 +28,16 @@ png = { version = "0.18.1", optional = true }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 tar = { version = "0.4.46", default-features = false }
 flate2 = "1.1.11"
+# H.264, built from source. Screen sharing only.
+openh264 = "0.9.10"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Recording and controlling the screen; Linux can only watch for now.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+xcap = "0.10.0"
+enigo = "0.6.1"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
