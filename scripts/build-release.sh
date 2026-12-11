@@ -57,8 +57,15 @@ package() { # package <binary> <target>
     cp "$1" "$stage/swarmshare"
     chmod 755 "$stage/swarmshare"
     xattr -c "$stage/swarmshare" 2>/dev/null || true
-    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --uid 0 --gid 0 \
+    # ustar: otherwise macOS tar may store runs of zeros as a "sparse" entry, which the
+    # self-updater can't read.
+    COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-mac-metadata --uid 0 --gid 0 \
         -C "$stage" -czf "$out/swarmshare-$version-$2.tar.gz" swarmshare
+    # A plain entry has its name in the very first bytes.
+    if [ "$(gunzip -c "$out/swarmshare-$version-$2.tar.gz" 2>/dev/null | head -c 10)" != swarmshare ]; then
+        echo "$2: the package is in a format the self-updater can't read" >&2
+        exit 1
+    fi
     rm -rf "$stage"
 }
 d=target/docker-bullseye
