@@ -104,7 +104,7 @@ enum Command {
         #[arg(long)]
         download_only: bool,
     },
-    /// Share a file with contacts. Runs until Ctrl-C.
+    /// Share a file or folder with contacts. Runs until Ctrl-C.
     Send {
         path: PathBuf,
         /// Device ID of a contact to offer the file to (repeat for several). Without it,
@@ -115,7 +115,7 @@ enum Command {
         #[arg(long = "group", value_name = "NAME")]
         group: Vec<String>,
     },
-    /// Download a file from a ticket. Resumes automatically if interrupted.
+    /// Download a file or folder from a ticket. Resumes automatically if interrupted.
     Get {
         ticket: String,
         /// Directory to save into.
@@ -450,6 +450,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
                             ticket: ticket.to_string(),
                             name: share.manifest.name.clone(),
                             size: share.manifest.size,
+                            files: share.files,
                         })
                         .await?;
                     for id in &res.delivered {
@@ -476,11 +477,17 @@ async fn run_cli(cli: Cli) -> Result<()> {
             }
             let m = &share.manifest;
             eprintln!(
-                "sharing {} ({}, {} chunks) with your contacts\nor run on the other device:\n",
+                "sharing {} ({}{}) with your contacts\nor run on the other device:\n",
                 m.name,
+                share
+                    .files
+                    .map(|n| format!("folder, {}, ", get::files(n)))
+                    .unwrap_or_default(),
                 get::human(m.size as f64),
-                m.chunks.len()
             );
+            if share.skipped > 0 {
+                eprintln!("(links aren't sent: {} left out)\n", share.skipped);
+            }
             println!("swarmshare get {ticket}");
             eprintln!("\npress Ctrl-C to stop sharing");
             tokio::signal::ctrl_c().await?;
@@ -878,6 +885,135 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::metadata(saved).unwrap().len(), 0);
+        router.shutdown().await.unwrap();
+    }
+
+    /// Relative paths and contents of everything in a folder; folders have no contents.
+    fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        let mut todo = vec![root.to_owned()];
+        while let Some(dir) = todo.pop() {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                let rel = path.strip_prefix(root).unwrap().to_owned();
+                if path.is_dir() {
+                    out.push((rel, None));
+                    todo.push(path);
+                } else {
+                    out.push((rel, Some(std::fs::read(&path).unwrap())));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn sample_folder(root: &Path) {
+        std::fs::create_dir_all(root.join("deep/er/still")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        write_random_file(&root.join("big.bin"), 2 * 1024 * 1024 + 99);
+        write_random_file(&root.join("deep/er/mid.bin"), 1024 * 1024);
+        write_random_file(&root.join("deep/nothing"), 0);
+        for i in 0..500 {
+            let data = format!("small file {i}").repeat(i % 7);
+            std::fs::write(root.join(format!("deep/er/still/{i}.txt")), data).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn transfers_folder_end_to_end() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let root = src.path().join("My project.v2");
+        sample_folder(&root);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let run = root.join("run.sh");
+            std::fs::write(&run, "#!/bin/sh").unwrap();
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let (router, ticket) = serve(&root).await;
+        let client = local_endpoint().await;
+        let saved = get::download(&client, &ticket, &opts(dst.path()))
+            .await
+            .unwrap();
+        assert_eq!(saved, dst.path().join("My project.v2"));
+        assert_eq!(tree(&saved), tree(&root));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| saved.join(p).metadata().unwrap().permissions().mode() & 0o111;
+            assert_eq!(mode("run.sh"), 0o111);
+            assert_eq!(mode("big.bin"), 0);
+        }
+
+        // An existing folder is never merged into.
+        let err = get::download(&client, &ticket, &opts(dst.path()))
+            .await
+            .unwrap_err();
+        assert!(err.is::<get::Fatal>(), "{err:#}");
+        let again = get::Options {
+            unique_name: true,
+            ..opts(dst.path())
+        };
+        let second = get::download(&client, &ticket, &again).await.unwrap();
+        assert_eq!(second, dst.path().join("My project.v2 (1)"));
+        assert_eq!(tree(&second), tree(&root));
+        assert_eq!(
+            std::fs::read_dir(dst.path()).unwrap().count(),
+            2,
+            "no leftovers"
+        );
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumes_a_partial_folder() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let root = src.path().join("Photos");
+        sample_folder(&root);
+        let (router, ticket) = serve(&root).await;
+        let client = local_endpoint().await;
+        let saved = get::download(&client, &ticket, &opts(dst.path()))
+            .await
+            .unwrap();
+
+        // Turn the finished download back into a damaged, partial one.
+        let part = format!("Photos.{}.part", &ticket.share.to_string()[..8]);
+        let part = dst.path().join(part);
+        std::fs::rename(&saved, &part).unwrap();
+        std::fs::remove_file(part.join("big.bin")).unwrap();
+        std::fs::remove_dir(part.join("empty")).unwrap();
+        std::fs::write(part.join("deep/er/still/6.txt"), "wrong").unwrap();
+
+        let (tx, rx) = tokio::sync::watch::channel(get::Progress::default());
+        let o = get::Options {
+            progress: Some(tx),
+            ..opts(dst.path())
+        };
+        let saved = get::download(&client, &ticket, &o).await.unwrap();
+        assert_eq!(tree(&saved), tree(&root));
+        assert_eq!(rx.borrow().done, rx.borrow().total);
+        assert!(!part.exists());
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transfers_a_folder_without_data() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let root = src.path().join("Empty");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("zero"), b"").unwrap();
+        let (router, ticket) = serve(&root).await;
+        let client = local_endpoint().await;
+        let saved = get::download(&client, &ticket, &opts(dst.path()))
+            .await
+            .unwrap();
+        assert_eq!(tree(&saved), tree(&root));
         router.shutdown().await.unwrap();
     }
 }

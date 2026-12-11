@@ -84,7 +84,7 @@ Release packages for every platform: `scripts/build-release.sh`.
 
 Early but working: the desktop app, contacts, offers inbox and resumable single-file
 transfers work on macOS and Linux; the Windows build is new and still being tested. Folders
-and swarm downloads are next. Builds are not yet code-signed by Apple or Microsoft; the installers avoid the
+can be sent too. Swarm downloads are next. Builds are not yet code-signed by Apple or Microsoft; the installers avoid the
 "unverified app" prompts. Contributions and bug reports are welcome.
 
 ## License

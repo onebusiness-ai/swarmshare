@@ -3,7 +3,7 @@
 use std::{
     collections::VecDeque,
     fmt,
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -14,10 +14,17 @@ use iroh::{
     Endpoint,
     endpoint::{Connection, ConnectionError},
 };
-use swarmshare_proto::{ALPN, MAX_FRAME, Manifest, Request, Response, ShareId, Ticket};
+use swarmshare_proto::{
+    ALPN, MAX_FRAME, Manifest, Request, Response, ShareId, Ticket, folder::FileList,
+};
 use tokio::{sync::watch, task::JoinSet};
 
-use crate::{coordinator::Gate, fileio, net, send::CLOSE_NOT_A_CONTACT};
+use crate::{
+    coordinator::Gate,
+    fileio::{self, Store},
+    net,
+    send::CLOSE_NOT_A_CONTACT,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -64,7 +71,7 @@ pub struct Progress {
     /// Smoothed transfer rate in bytes per second.
     pub rate: f64,
     pub phase: Phase,
-    /// The partial file being written, once known.
+    /// The partial file or folder being written, once known.
     pub part_path: Option<PathBuf>,
 }
 
@@ -93,7 +100,7 @@ impl Options {
 /// State that survives reconnects.
 struct State {
     manifest: Arc<Manifest>,
-    file: Arc<File>,
+    store: Arc<Store>,
     done: Vec<bool>,
     done_bytes: u64,
     part_path: PathBuf,
@@ -181,7 +188,7 @@ async fn attempt(
         }
         let st = state.as_mut().expect("state initialized above");
         fetch_missing(&conn, ticket.share, st, opts).await?;
-        finalize(st).await
+        finalize(st, ticket.share, opts).await
     }
     .await;
     if let Some(logger) = logger {
@@ -200,14 +207,14 @@ async fn attempt(
     result
 }
 
-/// Fetches and checks the manifest, then opens (or resumes) the `.part` file.
+/// Fetches and checks the manifest, then opens (or resumes) the `.part` file or folder.
 async fn prepare(conn: &Connection, share: ShareId, opts: &Options) -> Result<State> {
     let (mut send, mut recv) = conn.open_bi().await?;
     net::write_frame(&mut send, &Request::GetManifest { share }).await?;
     send.finish()?;
     let manifest = match net::read_frame::<Response>(&mut recv, MAX_FRAME).await? {
         Response::Manifest(m) => m,
-        Response::NotFound => return Err(fatal("provider is not sharing this file")),
+        Response::NotFound => return Err(fatal("the sender is no longer sharing this")),
         other => bail!("unexpected response to manifest request: {other:?}"),
     };
     if manifest.id() != share {
@@ -217,9 +224,30 @@ async fn prepare(conn: &Connection, share: ShareId, opts: &Options) -> Result<St
     }
     manifest
         .validate()
-        .map_err(|e| fatal(format!("invalid manifest: {e:#}")))?;
+        .map_err(|e| fatal(format!("this can't be downloaded: {e:#}")))?;
 
-    let (final_path, part_path) = destination(&opts.out_dir, &manifest.name, opts.unique_name)?;
+    let list = match manifest.list_chunk() {
+        Some((index, hash)) => {
+            let bytes = request_chunk(conn, share, index, None).await?;
+            ensure!(
+                fileio::hash_chunk(&bytes) == hash,
+                "the file list failed hash verification"
+            );
+            // It is what the sender's manifest promised, so if it's bad, it stays bad.
+            let list = FileList::decode(&bytes)
+                .and_then(|l| l.validate(manifest.size).map(|()| l))
+                .map_err(|e| fatal(format!("this folder can't be downloaded: {e:#}")))?;
+            Some(list)
+        }
+        None => None,
+    };
+
+    let (final_path, part_path) = destination(
+        &opts.out_dir,
+        &manifest.name,
+        opts.unique_name,
+        list.is_some().then_some(share),
+    )?;
     let manifest = Arc::new(manifest);
     let quiet = opts.quiet;
     opts.report(|p| {
@@ -231,15 +259,16 @@ async fn prepare(conn: &Connection, share: ShareId, opts: &Options) -> Result<St
 
     let m = manifest.clone();
     let pp = part_path.clone();
-    let (file, done) = tokio::task::spawn_blocking(move || open_part(&pp, &m, quiet)).await??;
-    let done_bytes = (0..manifest.chunks.len() as u64)
+    let (store, done) =
+        tokio::task::spawn_blocking(move || open_part(&pp, &m, list.as_ref(), quiet)).await??;
+    let done_bytes = (0..done.len() as u64)
         .filter(|i| done[*i as usize])
         .map(|i| manifest.chunk_len(i))
         .sum();
     opts.report(|p| p.done = done_bytes);
     Ok(State {
         manifest,
-        file: Arc::new(file),
+        store: Arc::new(store),
         done,
         done_bytes,
         part_path,
@@ -249,9 +278,17 @@ async fn prepare(conn: &Connection, share: ShareId, opts: &Options) -> Result<St
 
 /// Where to save `name`: the final path and its `.part` file. With `unique`, the first of
 /// "name", "name (1)", ... that doesn't exist yet; a matching `.part` is resumed.
-fn destination(dir: &Path, name: &str, unique: bool) -> Result<(PathBuf, PathBuf)> {
+///
+/// For a folder, pass its share: that goes into the `.part` name, so that files left from
+/// a different folder of the same name never get mixed in.
+fn destination(
+    dir: &Path,
+    name: &str,
+    unique: bool,
+    folder: Option<ShareId>,
+) -> Result<(PathBuf, PathBuf)> {
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        Some((stem, ext)) if !stem.is_empty() && folder.is_none() => (stem, format!(".{ext}")),
         _ => (name, String::new()),
     };
     for n in 0..1000 {
@@ -262,7 +299,11 @@ fn destination(dir: &Path, name: &str, unique: bool) -> Result<(PathBuf, PathBuf
         };
         let final_path = dir.join(&candidate);
         if !final_path.exists() {
-            return Ok((final_path, dir.join(format!("{candidate}.part"))));
+            let part = match folder {
+                Some(id) => format!("{candidate}.{}.part", &id.to_string()[..8]),
+                None => format!("{candidate}.part"),
+            };
+            return Ok((final_path, dir.join(part)));
         }
         if !unique {
             break;
@@ -274,31 +315,48 @@ fn destination(dir: &Path, name: &str, unique: bool) -> Result<(PathBuf, PathBuf
     )))
 }
 
-/// Opens the `.part` file and works out which chunks it already holds by re-hashing them.
-fn open_part(path: &Path, manifest: &Manifest, quiet: bool) -> Result<(File, Vec<bool>)> {
+/// Opens the `.part` file or folder and works out which chunks it already holds by
+/// re-hashing them.
+fn open_part(
+    path: &Path,
+    manifest: &Manifest,
+    list: Option<&FileList>,
+    quiet: bool,
+) -> Result<(Store, Vec<bool>)> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| fatal(format!("creating {}: {e}", dir.display())))?;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))
-        .map_err(|e| fatal(format!("{e:#}")))?;
-    let existing = file.metadata()?.len();
-    file.set_len(manifest.size)
-        .map_err(|e| fatal(format!("cannot allocate {} bytes: {e}", manifest.size)))?;
+    // How much of the stream may already be there.
+    let existing;
+    let store = if let Some(list) = list {
+        let (store, resumed) = fileio::create_folder(path, list)
+            .map_err(|e| fatal(format!("can't create the folder: {e}")))?;
+        existing = if resumed { manifest.size } else { 0 };
+        store
+    } else {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))
+            .map_err(|e| fatal(format!("{e:#}")))?;
+        existing = file.metadata()?.len();
+        file.set_len(manifest.size)
+            .map_err(|e| fatal(format!("cannot allocate {} bytes: {e}", manifest.size)))?;
+        Store::File(file)
+    };
 
-    let mut done = vec![false; manifest.chunks.len()];
+    let mut done = vec![false; manifest.data_chunks().len()];
     if existing > 0 {
-        for (i, expected) in manifest.chunks.iter().enumerate() {
+        for (i, expected) in manifest.data_chunks().iter().enumerate() {
             let index = i as u64;
             if index * manifest.chunk_size as u64 >= existing {
                 break;
             }
-            let data = fileio::read_chunk(&file, manifest, index)?;
+            let data = store.read_chunk(manifest, index)?;
             done[i] = fileio::hash_chunk(&data) == *expected;
         }
         if !quiet {
@@ -309,7 +367,7 @@ fn open_part(path: &Path, manifest: &Manifest, quiet: bool) -> Result<(File, Vec
             );
         }
     }
-    Ok((file, done))
+    Ok((store, done))
 }
 
 async fn fetch_missing(
@@ -337,7 +395,7 @@ async fn fetch_missing(
                 conn.clone(),
                 share,
                 st.manifest.clone(),
-                st.file.clone(),
+                st.store.clone(),
                 index,
             ));
         }
@@ -371,51 +429,78 @@ async fn fetch_missing(
     Ok(())
 }
 
-async fn fetch_chunk(
-    conn: Connection,
+/// Asks for one chunk and returns its (unverified) bytes. `expected` is its length, if
+/// known beforehand.
+async fn request_chunk(
+    conn: &Connection,
     share: ShareId,
-    manifest: Arc<Manifest>,
-    file: Arc<File>,
     index: u64,
-) -> Result<u64> {
+    expected: Option<u64>,
+) -> Result<Vec<u8>> {
     let work = async {
         let (mut send, mut recv) = conn.open_bi().await?;
         net::write_frame(&mut send, &Request::GetChunk { share, index }).await?;
         send.finish()?;
-        let expected = manifest.chunk_len(index);
-        match net::read_frame::<Response>(&mut recv, 64 * 1024).await? {
-            Response::Chunk { len } => ensure!(
-                len == expected,
-                "chunk {index}: provider sent {len} bytes, expected {expected}"
-            ),
+        let len = match net::read_frame::<Response>(&mut recv, 64 * 1024).await? {
+            Response::Chunk { len } => len,
             Response::NotFound => bail!("provider no longer has chunk {index}"),
             Response::Error(e) => bail!("provider error: {e}"),
             other => bail!("unexpected response to chunk request: {other:?}"),
+        };
+        match expected {
+            Some(expected) => ensure!(
+                len == expected,
+                "chunk {index}: provider sent {len} bytes, expected {expected}"
+            ),
+            None => ensure!(len <= MAX_FRAME as u64, "chunk {index} is too large"),
         }
-        let mut data = vec![0u8; expected as usize];
+        let mut data = vec![0u8; len as usize];
         recv.read_exact(&mut data).await?;
-        ensure!(
-            fileio::hash_chunk(&data) == manifest.chunks[index as usize],
-            "chunk {index} failed hash verification"
-        );
-        let offset = index * manifest.chunk_size as u64;
-        tokio::task::spawn_blocking(move || fileio::write_all_at(&file, &data, offset)).await??;
-        Ok(index)
+        Ok(data)
     };
     tokio::time::timeout(CHUNK_TIMEOUT, work)
         .await
         .with_context(|| format!("chunk {index} timed out"))?
 }
 
-async fn finalize(st: &State) -> Result<PathBuf> {
-    let file = st.file.clone();
-    let (part, fin) = (st.part_path.clone(), st.final_path.clone());
+async fn fetch_chunk(
+    conn: Connection,
+    share: ShareId,
+    manifest: Arc<Manifest>,
+    store: Arc<Store>,
+    index: u64,
+) -> Result<u64> {
+    let data = request_chunk(&conn, share, index, Some(manifest.chunk_len(index))).await?;
+    ensure!(
+        fileio::hash_chunk(&data) == manifest.chunks[index as usize],
+        "chunk {index} failed hash verification"
+    );
+    let offset = index * manifest.chunk_size as u64;
+    tokio::task::spawn_blocking(move || store.write_all_at(&data, offset)).await??;
+    Ok(index)
+}
+
+async fn finalize(st: &State, share: ShareId, opts: &Options) -> Result<PathBuf> {
+    let store = st.store.clone();
+    let (part, mut fin) = (st.part_path.clone(), st.final_path.clone());
+    let name = st.manifest.name.clone();
+    let folder = st.manifest.is_folder().then_some(share);
+    let (out_dir, unique) = (opts.out_dir.clone(), opts.unique_name);
     tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        file.sync_all()?;
+        store.sync()?;
         if fin.exists() {
-            return Err(fatal(format!("{} already exists", fin.display())));
+            // Something else took the name while this was downloading.
+            fin = destination(&out_dir, &name, unique, folder)?.0;
         }
-        std::fs::rename(&part, &fin).with_context(|| format!("renaming to {}", fin.display()))?;
+        // On Windows, a virus scanner looking at a new file can hold this up briefly.
+        let mut tries = 0;
+        while let Err(e) = std::fs::rename(&part, &fin) {
+            tries += 1;
+            if !cfg!(windows) || tries > 10 {
+                return Err(e).with_context(|| format!("renaming to {}", fin.display()));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
         Ok(fin)
     })
     .await?
@@ -432,6 +517,11 @@ fn print_progress(st: &State, start: Instant, start_bytes: u64) {
         human(st.manifest.size as f64),
         human(rate)
     );
+}
+
+/// "1 file", "12 files".
+pub fn files(n: u32) -> String {
+    format!("{n} {}", if n == 1 { "file" } else { "files" })
 }
 
 pub fn human(bytes: f64) -> String {

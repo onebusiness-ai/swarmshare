@@ -496,6 +496,14 @@ fn empty_state(ui: &mut Ui, title: &str, text: &str) {
     });
 }
 
+/// "1.2 MiB", or for a folder "1.2 MiB · folder, 12 files".
+fn size_text(size: u64, files: Option<u32>) -> String {
+    match files {
+        Some(n) => format!("{} · folder, {}", human(size), get::files(n)),
+        None => human(size),
+    }
+}
+
 fn human(bytes: u64) -> String {
     get::human(bytes as f64)
 }
@@ -681,7 +689,7 @@ impl App {
         page_title(
             ui,
             "Send files",
-            "Drop files in, pick who gets them, press Send. They download straight from this device.",
+            "Drop files or folders in, pick who gets them, press Send. They download straight from this device.",
         );
 
         // Drop zone.
@@ -694,13 +702,26 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     icon(ui, Icon::Send, 34.0, CYAN);
-                    ui.label(RichText::new("Drop files here").size(17.0).strong());
+                    ui.label(
+                        RichText::new("Drop files or folders here")
+                            .size(17.0)
+                            .strong(),
+                    );
                     ui.label(RichText::new("or").color(FAINT));
-                    if secondary(ui, "Choose files…")
-                        && let Some(paths) = rfd::FileDialog::new().pick_files()
-                    {
-                        self.add_files(paths);
-                    }
+                    ui.horizontal(|ui| {
+                        // Centered by hand: a row takes the full width.
+                        ui.add_space(((ui.available_width() - 270.0) / 2.0).max(0.0));
+                        if secondary(ui, "Choose files…")
+                            && let Some(paths) = rfd::FileDialog::new().pick_files()
+                        {
+                            self.add_files(paths);
+                        }
+                        if secondary(ui, "Choose folder…")
+                            && let Some(paths) = rfd::FileDialog::new().pick_folders()
+                        {
+                            self.add_files(paths);
+                        }
+                    });
                 });
             });
         zone.response.on_hover_cursor(egui::CursorIcon::Copy);
@@ -715,11 +736,15 @@ impl App {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
-                        let size = std::fs::metadata(path).map(|m| m.len()).ok();
-                        icon(ui, Icon::File, 18.0, VIOLET);
+                        let meta = std::fs::metadata(path).ok();
+                        let folder = meta.as_ref().is_some_and(|m| m.is_dir());
+                        let kind = if folder { Icon::Folder } else { Icon::File };
+                        icon(ui, kind, 18.0, VIOLET);
                         ui.label(RichText::new(name).strong());
-                        if let Some(size) = size {
-                            ui.label(RichText::new(human(size)).color(FAINT));
+                        if folder {
+                            ui.label(RichText::new("Folder").color(FAINT));
+                        } else if let Some(m) = meta {
+                            ui.label(RichText::new(human(m.len())).color(FAINT));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Remove").clicked() {
@@ -815,7 +840,7 @@ impl App {
             }
             if !ready {
                 let hint = if self.files.is_empty() {
-                    "Add a file to send."
+                    "Add a file or folder to send."
                 } else {
                     "Pick at least one contact or group."
                 };
@@ -837,8 +862,10 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&s.name).strong())
                                     .on_hover_text(s.path.display().to_string());
-                                if s.size > 0 {
-                                    ui.label(RichText::new(human(s.size)).color(FAINT));
+                                if s.size > 0 || s.files.is_some() {
+                                    ui.label(
+                                        RichText::new(size_text(s.size, s.files)).color(FAINT),
+                                    );
                                 }
                             });
                             let to: Vec<String> = s
@@ -926,7 +953,7 @@ impl App {
                         });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&o.name).size(17.0).strong());
-                            ui.label(RichText::new(human(o.size)).color(FAINT));
+                            ui.label(RichText::new(size_text(o.size, o.files)).color(FAINT));
                         });
                         ui.label(RichText::new(ago(o.created_at)).small().color(FAINT));
                     });
@@ -1664,6 +1691,7 @@ enum Icon {
     Contacts,
     Settings,
     File,
+    Folder,
 }
 
 fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) {
@@ -1733,6 +1761,19 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, kind: Icon, color: Color32) {
                     Stroke::new(w * 1.3, color),
                 );
             }
+        }
+        Icon::Folder => {
+            p.add(Shape::closed_line(
+                vec![
+                    at(-0.85, -0.65),
+                    at(-0.2, -0.65),
+                    at(0.0, -0.4),
+                    at(0.85, -0.4),
+                    at(0.85, 0.65),
+                    at(-0.85, 0.65),
+                ],
+                stroke,
+            ));
         }
         Icon::File => {
             p.add(Shape::closed_line(

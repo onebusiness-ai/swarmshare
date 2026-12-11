@@ -246,6 +246,9 @@ pub struct SendOfferRequest {
     pub ticket: String,
     pub name: String,
     pub size: u64,
+    /// For a folder: how many files are in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +268,9 @@ pub struct Offer {
     pub ticket: String,
     pub name: String,
     pub size: u64,
+    /// For a folder: how many files are in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u32>,
     /// Unix seconds.
     pub created_at: u64,
 }

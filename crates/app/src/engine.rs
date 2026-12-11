@@ -111,6 +111,8 @@ pub struct ShareView {
     pub name: String,
     pub path: PathBuf,
     pub size: u64,
+    /// For a folder: how many files it has.
+    pub files: Option<u32>,
     /// Device IDs the file was offered to.
     pub recipients: Vec<String>,
     pub served: u64,
@@ -622,12 +624,9 @@ impl Engine {
         match cmd {
             Command::Share { paths, to } => {
                 for path in paths {
-                    if !path.is_file() {
+                    if !path.is_file() && !path.is_dir() {
                         let shown = path.display().to_string();
-                        self.notice(
-                            format!("{shown} is not a file. Folders aren't supported yet."),
-                            true,
-                        );
+                        self.notice(format!("{shown} is not a file or folder."), true);
                         continue;
                     }
                     let key = self.next_key();
@@ -690,7 +689,11 @@ impl Engine {
                     if t.saved.state != TransferState::Done
                         && let Some(part) = t.progress.borrow().part_path.clone()
                     {
-                        let _ = std::fs::remove_file(part);
+                        let _ = if part.is_dir() {
+                            std::fs::remove_dir_all(part)
+                        } else {
+                            std::fs::remove_file(part)
+                        };
                     }
                     self.save();
                 }
@@ -943,7 +946,16 @@ impl Engine {
                             && let Some(net) = &self.net
                         {
                             entry.offered = true;
+                            let note = (share.skipped > 0).then(|| {
+                                format!(
+                                    "Links aren't sent: {} in {} left out.",
+                                    share.skipped, share.manifest.name
+                                )
+                            });
                             self.offer(net.endpoint.clone(), net.coord.clone(), share, to);
+                            if let Some(note) = note {
+                                self.notice(note, false);
+                            }
                             self.save();
                         }
                     }
@@ -1127,6 +1139,7 @@ impl Engine {
                     ticket: ticket.to_string(),
                     name: share.manifest.name.clone(),
                     size: share.manifest.size,
+                    files: share.files,
                 })
                 .await;
             if let Err(e) = coord.announce(share.id, true).await {
@@ -1156,6 +1169,7 @@ impl Engine {
                 ),
                 path: s.path.clone(),
                 size: s.share.as_ref().map_or(0, |sh| sh.manifest.size),
+                files: s.share.as_ref().and_then(|sh| sh.files),
                 recipients: s.to.clone(),
                 served: s.share.as_ref().map_or(0, |sh| sh.served_bytes()),
                 peers: s.share.as_ref().map_or(0, |sh| sh.peer_count()),

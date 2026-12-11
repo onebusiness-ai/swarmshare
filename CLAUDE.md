@@ -86,6 +86,9 @@ Publish packages first and `release.json` last.
 - Everything received from a peer is untrusted: validate manifests and file names
   (`swarmshare_proto::validate_file_name`), bound all lengths (`MAX_FRAME`, `MAX_CHUNK_SIZE`),
   and verify every chunk hash before it counts as done.
+- Folders (`crates/proto/src/folder.rs`) are one chunked stream plus a file list sent as an extra chunk
+  (`Manifest::FOLDER_VERSION`). Single files keep `Manifest::VERSION`, which 0.2+ apps can receive.
+  Never follow links when sending, and never open a path from a list before `FileList::validate`.
 - Bump the ALPN suffix (`swarmshare/transfer/N`) and `Manifest::VERSION` on breaking wire changes.
 - Must build and behave identically on Windows, macOS and Linux: no Unix-only APIs without a
   `cfg(windows)` counterpart.

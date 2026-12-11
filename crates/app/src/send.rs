@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs::File,
     path::Path,
     sync::{
         Arc, Mutex, RwLock,
@@ -10,7 +9,7 @@ use std::{
     },
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
@@ -39,12 +38,18 @@ struct Inner {
     shares: RwLock<HashMap<ShareId, Arc<Share>>>,
 }
 
-/// One shared file, with counters for the UI.
+/// One shared file or folder, with counters for the UI.
 #[derive(Debug)]
 pub struct Share {
     pub id: ShareId,
     pub manifest: Manifest,
-    file: File,
+    store: fileio::Store,
+    /// For a folder: the encoded file list.
+    list: Option<Vec<u8>>,
+    /// For a folder: how many files it has.
+    pub files: Option<u32>,
+    /// Links in a folder, which aren't sent.
+    pub skipped: usize,
     /// Bytes sent to peers, counting re-sends.
     served: AtomicU64,
     /// Devices that have requested this share.
@@ -71,18 +76,23 @@ impl Provider {
         }
     }
 
-    /// Hashes `path` and starts serving it. Sharing the same content twice returns the
+    /// Hashes `path` (a file or folder) and starts serving it. Sharing the same content twice returns the
     /// existing share.
     pub async fn add(&self, path: &Path) -> Result<Arc<Share>> {
         let path = path.to_owned();
         let share = tokio::task::spawn_blocking(move || -> Result<Share> {
-            let manifest = fileio::build_manifest(&path)?;
-            let file =
-                File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+            let source = fileio::open_source(&path)?;
+            let (list, files) = match source.list {
+                Some((list, files)) => (Some(list), u32::try_from(files).ok()),
+                None => (None, None),
+            };
             Ok(Share {
-                id: manifest.id(),
-                manifest,
-                file,
+                id: source.manifest.id(),
+                manifest: source.manifest,
+                store: source.store,
+                list,
+                files,
+                skipped: source.skipped,
                 served: AtomicU64::new(0),
                 peers: Mutex::default(),
             })
@@ -163,11 +173,19 @@ impl Provider {
                 net::write_frame(&mut send, &Response::Manifest(share.manifest.clone())).await?;
             }
             (Request::GetChunk { index, .. }, Some(share))
-                if index < share.manifest.chunks.len() as u64 =>
+                if share.manifest.list_chunk().is_some_and(|(i, _)| i == index) =>
+            {
+                let list = share.list.as_deref().unwrap_or_default();
+                let len = list.len() as u64;
+                net::write_frame(&mut send, &Response::Chunk { len }).await?;
+                send.write_all(list).await?;
+            }
+            (Request::GetChunk { index, .. }, Some(share))
+                if index < share.manifest.data_chunks().len() as u64 =>
             {
                 let s = share.clone();
                 let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                    let data = fileio::read_chunk(&s.file, &s.manifest, index)?;
+                    let data = s.store.read_chunk(&s.manifest, index)?;
                     // Detect the source file changing after we hashed it.
                     anyhow::ensure!(
                         fileio::hash_chunk(&data) == s.manifest.chunks[index as usize],
