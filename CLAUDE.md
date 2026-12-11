@@ -65,6 +65,14 @@ They add a launcher (macOS `~/Applications/SwarmShare.app`, Linux app-menu entry
 Start menu shortcut) using the icons the coordinator serves at `/icons/`. Linux app builds are
 glibc (built on Debian 11 for compatibility); musl builds are command-line only (`variant: cli`).
 
+## Releases and self-update
+
+`scripts/build-release.sh` builds every package and signs `release.json` with the release key, kept
+outside the repo (`~/.config/swarmshare-release/release-key`, never on a server or in git). Builds
+compiled with `SWARMSHARE_UPDATE_KEY` (= `scripts/update-key.pub`) update themselves
+(`crates/app/src/update.rs`); others never do. Replacing that key strands every installed app.
+Publish packages first and `release.json` last.
+
 ## Conventions
 
 - Work on feature branches (`feat/...`, `fix/...`) and merge into `main` (`--no-ff`) at

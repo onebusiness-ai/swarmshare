@@ -1,11 +1,18 @@
 //! Embeds the app icon and version info into the Windows executable, so Explorer, the
-//! taskbar and Start menu shortcuts show it. Does nothing on other systems.
+//! taskbar and Start menu shortcuts show it. On every system, records the build target for
+//! self-updates.
 
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/swarmshare.ico");
     println!("cargo:rerun-if-env-changed=WINDRES");
+    // Which release package this build updates itself from.
+    let mut target = env::var("TARGET").expect("TARGET");
+    if target.ends_with("-apple-darwin") {
+        target = "universal-apple-darwin".into();
+    }
+    println!("cargo:rustc-env=SWARMSHARE_TARGET={target}");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

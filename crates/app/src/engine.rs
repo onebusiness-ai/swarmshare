@@ -30,11 +30,13 @@ use tracing::{debug, warn};
 use crate::{
     book::Book,
     coordinator::{self, Coordinator, Gate, Registration},
-    get, net, send,
+    get, net, send, update,
 };
 
 const POLL_EVERY: Duration = Duration::from_secs(10);
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(600);
+const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(10);
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 const NOTICE_FOR: Duration = Duration::from_secs(6);
 const STATE_FILE: &str = "app-state.json";
 
@@ -59,6 +61,18 @@ pub struct Snapshot {
     pub transfers: Vec<TransferView>,
     pub download_dir: PathBuf,
     pub notices: Vec<Notice>,
+    pub update: UpdateView,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateView {
+    /// Check and download by itself.
+    pub auto: bool,
+    pub checking: bool,
+    /// The version that installs on the next start.
+    pub ready: Option<String>,
+    /// How the last check went; `None` before the first.
+    pub outcome: Option<Result<(), String>>,
 }
 
 impl Snapshot {
@@ -166,6 +180,8 @@ pub enum Command {
     DeleteGroup(String),
     Rename(String),
     SetDownloadDir(PathBuf),
+    SetAutoUpdate(bool),
+    CheckForUpdate,
     Refresh,
 }
 
@@ -229,6 +245,8 @@ pub fn start(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Saved {
     download_dir: PathBuf,
+    #[serde(default = "yes")]
+    auto_update: bool,
     #[serde(default)]
     shares: Vec<SavedShare>,
     #[serde(default)]
@@ -257,6 +275,10 @@ struct SavedTransfer {
     saved_as: Option<PathBuf>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 impl Saved {
     fn load(data_dir: &Path) -> Self {
         std::fs::read(data_dir.join(STATE_FILE))
@@ -266,6 +288,7 @@ impl Saved {
                 download_dir: dirs::download_dir()
                     .or_else(dirs::home_dir)
                     .unwrap_or_else(|| PathBuf::from(".")),
+                auto_update: true,
                 shares: Vec::new(),
                 transfers: Vec::new(),
             })
@@ -289,6 +312,7 @@ enum Event {
         result: Result<()>,
     },
     Renamed(Result<Registration>),
+    UpdateChecked(Result<Option<String>>),
 }
 
 struct ShareEntry {
@@ -337,6 +361,7 @@ struct Engine {
     /// Commands that need the network, held until it is up.
     pending: Vec<Command>,
     polling: bool,
+    update: UpdateView,
 }
 
 async fn run(
@@ -372,6 +397,10 @@ async fn run(
         next_key,
         pending: Vec::new(),
         polling: false,
+        update: UpdateView {
+            auto: saved.auto_update,
+            ..UpdateView::default()
+        },
     };
     match Book::load(&engine.cfg.data_dir) {
         Ok(book) => engine.book = book,
@@ -383,6 +412,10 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(400));
     let mut poll = tokio::time::interval(POLL_EVERY);
     let mut announce = tokio::time::interval(ANNOUNCE_EVERY);
+    let mut update_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + FIRST_UPDATE_CHECK,
+        UPDATE_CHECK_EVERY,
+    );
     let mut retry_registration = tokio::time::interval(POLL_EVERY);
     loop {
         tokio::select! {
@@ -403,6 +436,7 @@ async fn run(
             Some(ev) = event_rx.recv() => engine.event(ev).await,
             _ = tick.tick() => {}
             _ = poll.tick() => engine.poll(),
+            _ = update_check.tick(), if engine.update.auto => engine.check_for_update(false),
             _ = announce.tick() => engine.announce(),
             _ = retry_registration.tick(), if engine.reg.is_none() => engine.register(),
         }
@@ -468,6 +502,7 @@ impl Engine {
     fn save(&self) {
         let saved = Saved {
             download_dir: self.download_dir.clone(),
+            auto_update: self.update.auto,
             shares: self
                 .shares
                 .iter()
@@ -563,6 +598,8 @@ impl Engine {
         let needs_net = !matches!(
             cmd,
             Command::SetDownloadDir(_)
+                | Command::SetAutoUpdate(_)
+                | Command::CheckForUpdate
                 | Command::Pause(_)
                 | Command::Remove(_)
                 | Command::StopShare(_)
@@ -713,6 +750,19 @@ impl Engine {
                 self.download_dir = dir;
                 self.save();
             }
+            Command::SetAutoUpdate(on) => {
+                self.update.auto = on;
+                if !on {
+                    // Don't install something they've just said no to.
+                    update::discard(&self.cfg.data_dir);
+                    self.update.ready = None;
+                }
+                self.save();
+                if on {
+                    self.check_for_update(false);
+                }
+            }
+            Command::CheckForUpdate => self.check_for_update(true),
             Command::Refresh => self.poll(),
         }
     }
@@ -837,6 +887,23 @@ impl Engine {
             }
             .await;
             let _ = events.send(Event::Polled(r));
+        });
+    }
+
+    fn check_for_update(&mut self, retry: bool) {
+        if !update::supported() || self.update.checking {
+            return;
+        }
+        self.update.checking = true;
+        let base = self
+            .reg
+            .as_ref()
+            .map_or(&self.cfg.coordinator, |r| &r.coordinator)
+            .clone();
+        let (dir, events) = (self.cfg.data_dir.clone(), self.events.clone());
+        tokio::spawn(async move {
+            let r = update::fetch(&base, &dir, retry).await;
+            let _ = events.send(Event::UpdateChecked(r));
         });
     }
 
@@ -1015,6 +1082,19 @@ impl Engine {
                 );
                 self.reg = Some(reg);
             }
+            Event::UpdateChecked(result) => {
+                self.update.checking = false;
+                match result {
+                    Ok(version) => {
+                        self.update.ready = version;
+                        self.update.outcome = Some(Ok(()));
+                    }
+                    Err(e) => {
+                        warn!("update check failed: {e:#}");
+                        self.update.outcome = Some(Err(format!("{e:#}")));
+                    }
+                }
+            }
             Event::Renamed(Err(e)) => self.notice(format!("Rename failed: {e:#}"), true),
         }
     }
@@ -1114,6 +1194,7 @@ impl Engine {
             snap.transfers = transfers;
             snap.download_dir = self.download_dir.clone();
             snap.notices = self.notices.clone();
+            snap.update = self.update.clone();
         }
         (self.repaint)();
     }

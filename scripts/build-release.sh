@@ -7,12 +7,20 @@
 # aarch64-apple-darwin targets) and Docker. Linux and Windows builds run in the official
 # rust:1-bullseye image: glibc 2.31 keeps the Linux app running on older distributions
 # (Ubuntu 20.04+, Debian 11+).
+#
+# The builds update themselves from releases signed with the private half of
+# scripts/update-key.pub. That key is read from SWARMSHARE_RELEASE_KEY (default:
+# ~/.config/swarmshare-release/release-key); without it nothing is signed and installed
+# apps won't update. Forks: make your own key (see crates/proto/examples/release.rs).
 set -eu
 cd "$(dirname "$0")/.."
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 out="dist/$version"
 mkdir -p "$out"
+SWARMSHARE_UPDATE_KEY="$(cat scripts/update-key.pub)"
+export SWARMSHARE_UPDATE_KEY
+release_key="${SWARMSHARE_RELEASE_KEY:-$HOME/.config/swarmshare-release/release-key}"
 
 echo "== macOS universal"
 for t in x86_64-apple-darwin aarch64-apple-darwin; do
@@ -23,7 +31,7 @@ lipo -create -output target/swarmshare-universal \
 
 echo "== Linux and Windows (Docker)"
 docker run --rm -v "$PWD":/io -v swarmshare-cargo-registry:/usr/local/cargo/registry -w /io \
-    -e CARGO_TARGET_DIR=/io/target/docker-bullseye \
+    -e CARGO_TARGET_DIR=/io/target/docker-bullseye -e SWARMSHARE_UPDATE_KEY \
     -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     -e CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     -e CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
@@ -37,7 +45,7 @@ docker run --rm -v "$PWD":/io -v swarmshare-cargo-registry:/usr/local/cargo/regi
 
 echo "== Linux command-line build (static musl; links on Debian 12, not 11)"
 docker run --rm -v "$PWD":/io -v swarmshare-cargo-registry:/usr/local/cargo/registry -w /io \
-    -e CARGO_TARGET_DIR=/io/target/docker \
+    -e CARGO_TARGET_DIR=/io/target/docker -e SWARMSHARE_UPDATE_KEY \
     rust:1-bookworm sh -ec '
         apt-get update -qq
         apt-get install -y -qq musl-tools >/dev/null
@@ -62,3 +70,12 @@ cp "$d/x86_64-pc-windows-gnu/release/swarmshare.exe" "$out/swarmshare-$version-x
 chmod 644 "$out"/*
 xattr -c "$out"/* 2>/dev/null || true
 (cd "$out" && shasum -a 256 ./*)
+
+if [ -f "$release_key" ]; then
+    echo "== Signing"
+    cargo run -q --locked -p swarmshare-proto --example release -- \
+        sign "$release_key" "$SWARMSHARE_UPDATE_KEY" "$out" "$version"
+    echo "Publish release.json last: it is what tells installed apps to update."
+else
+    echo "WARNING: no release key at $release_key; release.json was not made"
+fi
