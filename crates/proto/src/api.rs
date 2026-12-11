@@ -186,6 +186,10 @@ pub struct Contact {
     pub name: Option<String>,
     /// Only revealed for mutual contacts.
     pub endpoint_id: Option<PublicKey>,
+    /// Unix seconds: when the two devices connected, or when a pending request was made.
+    /// Missing from coordinators older than 0.3.
+    #[serde(default)]
+    pub created_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -6,7 +6,7 @@
 //! [`Command`]s; it never blocks on the network.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -17,7 +17,9 @@ use iroh::{Endpoint, RelayUrl, SecretKey, protocol::Router};
 use serde::{Deserialize, Serialize};
 use swarmshare_proto::{
     ALPN, Ticket,
-    api::{Contact, ContactState, Offer, SendOfferRequest, validate_device_name},
+    api::{
+        Contact, ContactState, Offer, SendOfferRequest, normalize_device_id, validate_device_name,
+    },
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -26,6 +28,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
+    book::Book,
     coordinator::{self, Coordinator, Gate, Registration},
     get, net, send,
 };
@@ -50,6 +53,7 @@ pub struct Snapshot {
     pub status: Status,
     pub coordinator: String,
     pub contacts: Vec<Contact>,
+    pub book: Book,
     pub offers: Vec<Offer>,
     pub shares: Vec<ShareView>,
     pub transfers: Vec<TransferView>,
@@ -64,12 +68,12 @@ impl Snapshot {
             .filter(|c| c.state == ContactState::Mutual)
     }
 
+    pub fn offer_sender(&self, o: &Offer) -> String {
+        offer_sender(&self.book, &self.contacts, o)
+    }
+
     pub fn contact_name(&self, device_id: &str) -> String {
-        self.contacts
-            .iter()
-            .find(|c| c.device_id == device_id)
-            .and_then(|c| c.name.clone())
-            .unwrap_or_else(|| device_id.to_owned())
+        self.book.label_for(&self.contacts, device_id)
     }
 }
 
@@ -142,8 +146,24 @@ pub enum Command {
     Resume(u64),
     /// Forget a transfer; an unfinished one is cancelled and its partial file deleted.
     Remove(u64),
-    AddContact(String),
+    /// Add a device, optionally with a friendly name.
+    AddContact {
+        device_id: String,
+        name: String,
+    },
     RemoveContact(String),
+    /// Set a contact's friendly name; empty goes back to the device's own name.
+    SetContactName {
+        device_id: String,
+        name: String,
+    },
+    /// Create a group, or replace the one called `original`.
+    SaveGroup {
+        original: Option<String>,
+        name: String,
+        members: BTreeSet<String>,
+    },
+    DeleteGroup(String),
     Rename(String),
     SetDownloadDir(PathBuf),
     Refresh,
@@ -260,7 +280,14 @@ enum Event {
     Offered(String, Result<swarmshare_proto::api::SendOfferResponse>),
     Polled(Result<(Vec<Contact>, Vec<Offer>)>),
     TransferEnded(u64, Result<PathBuf>),
-    ContactChanged(Result<String>),
+    ContactAdded {
+        name: String,
+        result: Result<Contact>,
+    },
+    ContactRemoved {
+        device_id: String,
+        result: Result<()>,
+    },
     Renamed(Result<Registration>),
 }
 
@@ -299,6 +326,7 @@ struct Engine {
     shares: Vec<ShareEntry>,
     transfers: Vec<TransferEntry>,
     contacts: Vec<Contact>,
+    book: Book,
     offers: Vec<Offer>,
     /// Offers accepted or declined locally, hidden until the coordinator forgets them.
     handled_offers: HashSet<String>,
@@ -335,6 +363,7 @@ async fn run(
         shares: Vec::new(),
         transfers: Vec::new(),
         contacts: Vec::new(),
+        book: Book::default(),
         offers: Vec::new(),
         handled_offers: HashSet::new(),
         seen_offers: HashSet::new(),
@@ -344,6 +373,10 @@ async fn run(
         pending: Vec::new(),
         polling: false,
     };
+    match Book::load(&engine.cfg.data_dir) {
+        Ok(book) => engine.book = book,
+        Err(e) => engine.notice(format!("Can't load names and groups: {e:#}"), true),
+    }
     engine.restore(saved);
     engine.register();
 
@@ -374,6 +407,16 @@ async fn run(
             _ = retry_registration.tick(), if engine.reg.is_none() => engine.register(),
         }
         engine.publish();
+    }
+}
+
+/// Who an offer is from, preferring the user's own name for them.
+fn offer_sender(book: &Book, contacts: &[Contact], o: &Offer) -> String {
+    let label = book.label_for(contacts, &o.from_device_id);
+    if label == o.from_device_id {
+        o.from_name.clone()
+    } else {
+        label
     }
 }
 
@@ -523,6 +566,9 @@ impl Engine {
                 | Command::Pause(_)
                 | Command::Remove(_)
                 | Command::StopShare(_)
+                | Command::SetContactName { .. }
+                | Command::SaveGroup { .. }
+                | Command::DeleteGroup(_)
         );
         if needs_net && self.net.is_none() {
             if matches!(cmd, Command::Share { .. } | Command::Accept(_)) {
@@ -612,34 +658,31 @@ impl Engine {
                     self.save();
                 }
             }
-            Command::AddContact(device_id) => {
+            Command::AddContact { device_id, name } => {
                 let coord = self.coord();
                 let events = self.events.clone();
                 tokio::spawn(async move {
-                    let r = coord.add_contact(&device_id).await.map(|c| match c.state {
-                        ContactState::Mutual => format!(
-                            "You and {} are now connected.",
-                            c.name.as_deref().unwrap_or(&c.device_id)
-                        ),
-                        _ => format!(
-                            "Request sent to {}. You're connected once they add you too.",
-                            c.device_id
-                        ),
-                    });
-                    let _ = events.send(Event::ContactChanged(r));
+                    let result = coord.add_contact(&device_id).await;
+                    let _ = events.send(Event::ContactAdded { name, result });
                 });
             }
             Command::RemoveContact(device_id) => {
                 let coord = self.coord();
                 let events = self.events.clone();
                 tokio::spawn(async move {
-                    let r = coord
-                        .remove_contact(&device_id)
-                        .await
-                        .map(|()| "Contact removed.".to_owned());
-                    let _ = events.send(Event::ContactChanged(r));
+                    let result = coord.remove_contact(&device_id).await;
+                    let _ = events.send(Event::ContactRemoved { device_id, result });
                 });
             }
+            Command::SetContactName { device_id, name } => {
+                self.update_book(|b| b.set_name(&device_id, &name));
+            }
+            Command::SaveGroup {
+                original,
+                name,
+                members,
+            } => self.update_book(|b| b.save_group(original.as_deref(), &name, members)),
+            Command::DeleteGroup(name) => self.update_book(|b| b.delete_group(&name)),
             Command::Rename(name) => {
                 let name = name.trim().to_owned();
                 if let Err(e) = validate_device_name(&name) {
@@ -678,6 +721,13 @@ impl Engine {
         self.net.as_ref().expect("checked by caller").coord.clone()
     }
 
+    fn update_book(&mut self, change: impl FnOnce(&mut Book) -> Result<()>) {
+        match Book::update(&self.cfg.data_dir, change) {
+            Ok(book) => self.book = book,
+            Err(e) => self.notice(format!("Couldn't save: {e:#}"), true),
+        }
+    }
+
     fn hash_share(&mut self, key: u64) {
         let Some(net) = &self.net else { return };
         let Some(entry) = self.shares.iter().find(|s| s.key == key) else {
@@ -711,7 +761,7 @@ impl Engine {
                 id,
                 ticket: offer.ticket.clone(),
                 name: offer.name.clone(),
-                from: offer.from_name.clone(),
+                from: offer_sender(&self.book, &self.contacts, &offer),
                 size: offer.size,
                 out_dir: self.download_dir.clone(),
                 state: TransferState::Running,
@@ -851,7 +901,11 @@ impl Engine {
                     self.notice(
                         format!(
                             "{name} couldn't be offered to {}: not a mutual contact.",
-                            res.not_delivered.join(", ")
+                            res.not_delivered
+                                .iter()
+                                .map(|id| self.contact_name(id))
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ),
                         true,
                     );
@@ -872,9 +926,15 @@ impl Engine {
                                 .filter_map(|c| c.endpoint_id),
                         );
                         self.contacts = contacts;
+                        // The command line may have changed it. (A damaged file was
+                        // reported at startup, and is reported again on the next change.)
+                        if let Ok(book) = Book::load(&self.cfg.data_dir) {
+                            self.book = book;
+                        }
                         let live: HashSet<&str> = offers.iter().map(|o| o.id.as_str()).collect();
                         self.handled_offers.retain(|id| live.contains(id.as_str()));
                         let mut fresh = Vec::new();
+                        let (book, contacts) = (&self.book, &self.contacts);
                         self.offers = offers
                             .into_iter()
                             .filter(|o| !self.handled_offers.contains(&o.id))
@@ -882,7 +942,8 @@ impl Engine {
                                 if self.seen_offers.insert(o.id.clone()) {
                                     fresh.push(format!(
                                         "{} wants to send you {}",
-                                        o.from_name, o.name
+                                        offer_sender(book, contacts, o),
+                                        o.name
                                     ));
                                 }
                             })
@@ -914,9 +975,35 @@ impl Engine {
                 }
                 self.save();
             }
-            Event::ContactChanged(result) => {
+            Event::ContactAdded { name, result } => {
                 match result {
-                    Ok(text) => self.notice(text, false),
+                    Ok(c) => {
+                        if !name.trim().is_empty() {
+                            self.update_book(|b| b.set_name(&c.device_id, &name));
+                        }
+                        let who = self.book.label(&c);
+                        let text = match c.state {
+                            ContactState::Mutual => format!("You and {who} are now connected."),
+                            _ => format!(
+                                "Request sent to {who}. You're connected once they add you too."
+                            ),
+                        };
+                        self.notice(text, false);
+                    }
+                    Err(e) => self.notice(format!("{e:#}"), true),
+                }
+                self.poll();
+            }
+            Event::ContactRemoved { device_id, result } => {
+                match result {
+                    Ok(()) => {
+                        let id = normalize_device_id(&device_id).unwrap_or(device_id);
+                        self.update_book(|b| {
+                            b.forget(&id);
+                            Ok(())
+                        });
+                        self.notice("Contact removed.", false);
+                    }
                     Err(e) => self.notice(format!("{e:#}"), true),
                 }
                 self.poll();
@@ -933,11 +1020,7 @@ impl Engine {
     }
 
     fn contact_name(&self, device_id: &str) -> String {
-        self.contacts
-            .iter()
-            .find(|c| c.device_id == device_id)
-            .and_then(|c| c.name.clone())
-            .unwrap_or_else(|| device_id.to_owned())
+        self.book.label_for(&self.contacts, device_id)
     }
 
     fn offer(
@@ -1023,6 +1106,9 @@ impl Engine {
             });
             snap.status = self.status.clone();
             snap.contacts = self.contacts.clone();
+            snap.contacts
+                .sort_by_cached_key(|c| self.book.label(c).to_lowercase());
+            snap.book = self.book.clone();
             snap.offers = self.offers.clone();
             snap.shares = shares;
             snap.transfers = transfers;

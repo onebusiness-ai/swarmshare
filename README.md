@@ -35,11 +35,16 @@ Open SwarmShare, copy your Device ID and send it to a friend; add theirs under *
 Then drop files on the **Send** page and tick who gets them. They see the file in their
 **Inbox** and accept it; it downloads straight from your device.
 
+Give contacts your own names, and put them in groups to send to everyone at once. Names and
+groups stay on your device.
+
 From a terminal:
 ```sh
 swarmshare id                          # your Device ID
 swarmshare contacts add K7Q2-9XMA-3FDP # both sides add each other
 swarmshare send report.pdf --to K7Q2-9XMA-3FDP
+swarmshare contacts rename K7Q2-9XMA-3FDP "Ann" # your own name for a contact
+swarmshare groups create Family K7Q2-9XMA-3FDP # then: send report.pdf --group Family
 swarmshare --help
 ```
 

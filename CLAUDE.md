@@ -71,6 +71,8 @@ glibc (built on Debian 11 for compatibility); musl builds are command-line only 
   milestones. Commit at each meaningful step.
 - Devices only exchange data with **mutual contacts**. Enforce on both sides: the sender checks every
   connection and request (`Gate`), the receiver refuses tickets from non-contacts.
+- Friendly names and groups (`crates/app/src/book.rs`, `contact-book.json`) are private to the device:
+  never send them to the coordinator or to contacts.
 - Coordinator requests are signed with the device key (`swarmshare_proto::api::sign_request`); never add
   password/session auth or any endpoint that lists or searches devices.
 - Everything received from a peer is untrusted: validate manifests and file names
