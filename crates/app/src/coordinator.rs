@@ -16,9 +16,9 @@ use swarmshare_proto::{
     ShareId,
     api::{
         API_PREFIX, AUTH_HEADER, AddContactRequest, AnnounceRequest, Contact, ContactsResponse,
-        DeviceInfo, ErrorBody, MAX_DEVICE_NAME, Offer, OffersResponse, PeersResponse,
-        RegisterRequest, SendOfferRequest, SendOfferResponse, ServerInfo, sign_request,
-        validate_device_name,
+        DeviceInfo, ErrorBody, MAX_DEVICE_NAME, MAX_OFFER_RECIPIENTS, Offer, OffersResponse,
+        PeersResponse, RegisterRequest, SendOfferRequest, SendOfferResponse, ServerInfo,
+        sign_request, validate_device_name,
     },
 };
 use tracing::{debug, warn};
@@ -153,8 +153,23 @@ impl Coordinator {
     }
 
     /// Puts an offer for `ticket` in the inboxes of the given contacts.
+    /// Any number of recipients: the coordinator limits each request, so large groups are
+    /// sent in several.
     pub async fn send_offer(&self, req: &SendOfferRequest) -> Result<SendOfferResponse> {
-        self.json(Method::POST, "/offers", Some(req)).await
+        let mut all = SendOfferResponse {
+            delivered: Vec::new(),
+            not_delivered: Vec::new(),
+        };
+        for to in req.to.chunks(MAX_OFFER_RECIPIENTS) {
+            let part = SendOfferRequest {
+                to: to.to_vec(),
+                ..req.clone()
+            };
+            let res: SendOfferResponse = self.json(Method::POST, "/offers", Some(&part)).await?;
+            all.delivered.extend(res.delivered);
+            all.not_delivered.extend(res.not_delivered);
+        }
+        Ok(all)
     }
 
     /// Offers waiting for this device.

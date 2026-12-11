@@ -6,6 +6,7 @@
 // menu. Command-line use re-attaches to the calling terminal (see `attach_console`).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod book;
 mod coordinator;
 mod engine;
 mod fileio;
@@ -15,17 +16,22 @@ mod net;
 mod send;
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
+use book::Book;
 use clap::{Parser, Subcommand};
 use coordinator::{Coordinator, Gate, Registration};
 use iroh::{RelayUrl, SecretKey, protocol::Router};
 use swarmshare_proto::{
     ALPN, Ticket,
-    api::{ContactState, DEFAULT_COORDINATOR, SendOfferRequest, validate_device_name},
+    api::{
+        Contact, ContactState, DEFAULT_COORDINATOR, SendOfferRequest, normalize_device_id,
+        validate_device_name,
+    },
 };
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
@@ -86,6 +92,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<ContactsCmd>,
     },
+    /// List, create or change groups of contacts. Only this device knows about them.
+    Groups {
+        #[command(subcommand)]
+        action: Option<GroupsCmd>,
+    },
     /// Share a file with contacts. Runs until Ctrl-C.
     Send {
         path: PathBuf,
@@ -93,6 +104,9 @@ enum Command {
         /// a ticket is printed for you to pass on.
         #[arg(long = "to", value_name = "DEVICE-ID")]
         to: Vec<String>,
+        /// Offer the file to everyone in a group (repeat for several).
+        #[arg(long = "group", value_name = "NAME")]
+        group: Vec<String>,
     },
     /// Download a file from a ticket. Resumes automatically if interrupted.
     Get {
@@ -111,9 +125,47 @@ enum ContactsCmd {
     /// Show contacts and pending requests.
     List,
     /// Add a device by its Device ID. You're connected once they add you too.
-    Add { device_id: String },
+    Add {
+        device_id: String,
+        /// Your own name for them. Only this device sees it.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Set your own name for a contact. Leave the name out to clear it.
+    Rename {
+        device_id: String,
+        name: Option<String>,
+    },
     /// Remove a contact, or decline an incoming request.
     Remove { device_id: String },
+}
+
+#[derive(Subcommand, Clone)]
+enum GroupsCmd {
+    /// Show groups and who is in them.
+    List,
+    /// Create a group.
+    Create {
+        name: String,
+        /// Device IDs of contacts to put in it.
+        members: Vec<String>,
+    },
+    /// Add contacts to a group.
+    Add {
+        name: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+    },
+    /// Take contacts out of a group.
+    Remove {
+        name: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+    },
+    /// Rename a group.
+    Rename { name: String, new_name: String },
+    /// Delete a group. The contacts in it stay.
+    Delete { name: String },
 }
 
 fn main() -> Result<()> {
@@ -254,14 +306,19 @@ async fn run_cli(cli: Cli) -> Result<()> {
             let (coord, _) = registered_client(&cli, &data_dir, &key).await?;
             match action.clone().unwrap_or(ContactsCmd::List) {
                 ContactsCmd::List => {
-                    print_contacts(&coordinator::fetch_contacts(&coord, &data_dir).await?)
+                    let contacts = coordinator::fetch_contacts(&coord, &data_dir).await?;
+                    print_contacts(&contacts, &Book::load(&data_dir)?);
                 }
-                ContactsCmd::Add { device_id } => {
+                ContactsCmd::Add { device_id, name } => {
                     let c = coord.add_contact(&device_id).await?;
+                    let book = match name {
+                        Some(name) => Book::update(&data_dir, |b| b.set_name(&c.device_id, &name))?,
+                        None => Book::load(&data_dir)?,
+                    };
                     match c.state {
                         ContactState::Mutual => println!(
                             "{} ({}) is now a contact. You can send files to each other.",
-                            c.name.as_deref().unwrap_or("?"),
+                            book.label(&c),
                             c.device_id
                         ),
                         _ => println!(
@@ -270,16 +327,65 @@ async fn run_cli(cli: Cli) -> Result<()> {
                         ),
                     }
                 }
+                ContactsCmd::Rename { device_id, name } => {
+                    let contacts = coordinator::fetch_contacts(&coord, &data_dir)
+                        .await?
+                        .contacts;
+                    let id = known_contact(&contacts, &device_id)?;
+                    let book = Book::update(&data_dir, |b| {
+                        b.set_name(&id, name.as_deref().unwrap_or_default())
+                    })?;
+                    println!(
+                        "{id} is now shown as \"{}\".",
+                        book.label_for(&contacts, &id)
+                    );
+                }
                 ContactsCmd::Remove { device_id } => {
                     coord.remove_contact(&device_id).await?;
+                    let id = normalize_device_id(&device_id).unwrap_or(device_id);
+                    Book::update(&data_dir, |b| {
+                        b.forget(&id);
+                        Ok(())
+                    })?;
                     println!("Removed. Neither device can send to the other any more.");
                 }
             }
         }
-        Some(Command::Send { ref path, ref to }) => {
-            if cli.open && !to.is_empty() {
-                bail!("--to needs the coordinator, so it can't be combined with --open");
+        Some(Command::Groups { ref action }) => {
+            let (coord, _) = registered_client(&cli, &data_dir, &key).await?;
+            let contacts = coordinator::fetch_contacts(&coord, &data_dir)
+                .await?
+                .contacts;
+            groups(
+                action.clone().unwrap_or(GroupsCmd::List),
+                &data_dir,
+                &contacts,
+            )?;
+        }
+        Some(Command::Send {
+            ref path,
+            ref to,
+            ref group,
+        }) => {
+            if cli.open && !(to.is_empty() && group.is_empty()) {
+                bail!(
+                    "--to and --group need the coordinator, so they can't be combined with --open"
+                );
             }
+            let book = Book::load(&data_dir)?;
+            // A set, so that someone in two groups gets one offer.
+            let mut recipients = BTreeSet::new();
+            for id in to {
+                recipients.insert(normalize_device_id(id).unwrap_or_else(|| id.clone()));
+            }
+            for name in group {
+                let members = &book.expect_group(name)?.members;
+                if members.is_empty() {
+                    bail!("the group \"{name}\" is empty");
+                }
+                recipients.extend(members.iter().cloned());
+            }
+            let to: Vec<String> = recipients.into_iter().collect();
             let (gate, coord, relay) = transfer_setup(&cli, &data_dir, &key).await?;
             eprintln!("hashing {} ...", path.display());
             let provider = send::Provider::new(gate.clone());
@@ -414,7 +520,84 @@ async fn transfer_setup(
     Ok((gate, Some(coord), relay))
 }
 
-fn print_contacts(contacts: &swarmshare_proto::api::ContactsResponse) {
+/// The canonical Device ID of someone in the contact list.
+fn known_contact(contacts: &[Contact], input: &str) -> Result<String> {
+    let id = normalize_device_id(input).with_context(|| format!("{input:?} is not a Device ID"))?;
+    if !contacts.iter().any(|c| c.device_id == id) {
+        bail!("{id} is not one of your contacts");
+    }
+    Ok(id)
+}
+
+fn groups(action: GroupsCmd, data_dir: &Path, contacts: &[Contact]) -> Result<()> {
+    let known = |members: &[String]| -> Result<BTreeSet<String>> {
+        members.iter().map(|m| known_contact(contacts, m)).collect()
+    };
+    match action {
+        GroupsCmd::List => {
+            let book = Book::load(data_dir)?;
+            if book.groups().is_empty() {
+                println!(
+                    "No groups yet. Create one with: swarmshare groups create <NAME> <DEVICE-ID>..."
+                );
+            }
+            for g in book.groups() {
+                println!("{}:", g.name);
+                for id in &g.members {
+                    println!("  {id}  {}", book.label_for(contacts, id));
+                }
+            }
+        }
+        GroupsCmd::Create { name, members } => {
+            let members = known(&members)?;
+            Book::update(data_dir, |b| b.save_group(None, &name, members))?;
+            println!("Created \"{}\".", name.trim());
+        }
+        GroupsCmd::Add { name, members } => {
+            let members = known(&members)?;
+            change_members(data_dir, &name, |m| m.extend(members))?;
+        }
+        GroupsCmd::Remove { name, members } => change_members(data_dir, &name, |m| {
+            for id in members {
+                m.remove(&normalize_device_id(&id).unwrap_or(id));
+            }
+        })?,
+        GroupsCmd::Rename { name, new_name } => {
+            Book::update(data_dir, |b| {
+                let members = b.expect_group(&name)?.members.clone();
+                b.save_group(Some(&name), &new_name, members)
+            })?;
+            println!("Renamed to \"{}\".", new_name.trim());
+        }
+        GroupsCmd::Delete { name } => {
+            Book::update(data_dir, |b| b.delete_group(&name))?;
+            println!("Deleted the group. Its contacts are still your contacts.");
+        }
+    }
+    Ok(())
+}
+
+fn change_members(
+    data_dir: &Path,
+    group: &str,
+    change: impl FnOnce(&mut BTreeSet<String>),
+) -> Result<()> {
+    let book = Book::update(data_dir, |b| {
+        let mut g = b.expect_group(group)?.clone();
+        change(&mut g.members);
+        b.save_group(Some(group), &g.name, g.members)
+    })?;
+    let g = book.expect_group(group)?;
+    let n = g.members.len();
+    println!(
+        "\"{}\" now has {n} contact{}.",
+        g.name,
+        if n == 1 { "" } else { "s" }
+    );
+    Ok(())
+}
+
+fn print_contacts(contacts: &swarmshare_proto::api::ContactsResponse, book: &Book) {
     if contacts.contacts.is_empty() {
         println!("No contacts yet. Add one with: swarmshare contacts add <DEVICE-ID>");
         return;
@@ -437,7 +620,16 @@ fn print_contacts(contacts: &swarmshare_proto::api::ContactsResponse) {
         }
         println!("{title}:");
         for c in group {
-            println!("  {}  {}", c.device_id, c.name.as_deref().unwrap_or(""));
+            let mut line = format!("  {}", c.device_id);
+            match (book.name(&c.device_id), c.name.as_deref()) {
+                (Some(mine), Some(own)) => line += &format!("  {mine} ({own})"),
+                (Some(name), None) | (None, Some(name)) => line += &format!("  {name}"),
+                (None, None) => {}
+            }
+            if let Some(since) = book::since(c) {
+                line += &format!("  [{since}]");
+            }
+            println!("{line}");
         }
         println!();
     }

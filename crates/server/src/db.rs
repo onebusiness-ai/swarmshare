@@ -255,8 +255,8 @@ pub fn list_contacts(conn: &Connection, me: &PublicKey) -> Result<Vec<Contact>> 
     let me_s = me.to_string();
     let mut stmt = conn.prepare(
         "SELECT d.device_id, d.name, d.endpoint_id,
-                EXISTS(SELECT 1 FROM contacts WHERE owner = ?1 AND target = d.endpoint_id) AS i_added,
-                EXISTS(SELECT 1 FROM contacts WHERE owner = d.endpoint_id AND target = ?1) AS they_added
+                (SELECT created_at FROM contacts WHERE owner = ?1 AND target = d.endpoint_id) AS i_added,
+                (SELECT created_at FROM contacts WHERE owner = d.endpoint_id AND target = ?1) AS they_added
          FROM devices d
          WHERE d.disabled = 0 AND d.endpoint_id != ?1 AND (
                d.endpoint_id IN (SELECT target FROM contacts WHERE owner = ?1)
@@ -267,11 +267,11 @@ pub fn list_contacts(conn: &Connection, me: &PublicKey) -> Result<Vec<Contact>> 
         let device_id: String = r.get(0)?;
         let name: String = r.get(1)?;
         let endpoint: String = r.get(2)?;
-        let i_added: bool = r.get(3)?;
-        let they_added: bool = r.get(4)?;
+        let i_added: Option<i64> = r.get(3)?;
+        let they_added: Option<i64> = r.get(4)?;
         let state = match (i_added, they_added) {
-            (true, true) => ContactState::Mutual,
-            (true, false) => ContactState::Outgoing,
+            (Some(_), Some(_)) => ContactState::Mutual,
+            (Some(_), None) => ContactState::Outgoing,
             _ => ContactState::Incoming,
         };
         Ok(Contact {
@@ -284,6 +284,8 @@ pub fn list_contacts(conn: &Connection, me: &PublicKey) -> Result<Vec<Contact>> 
             } else {
                 None
             },
+            // The later of the two: a mutual contact dates from the second device's add.
+            created_at: i_added.max(they_added).map(|t| t as u64),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -472,6 +474,36 @@ mod tests {
             list_contacts(&conn, &a.endpoint_id).unwrap().is_empty(),
             "removal is two-way"
         );
+    }
+
+    #[test]
+    fn contacts_carry_their_date() {
+        let db = Db::in_memory().unwrap();
+        let mut conn = db.conn.lock().unwrap();
+        let a = device(&mut conn, "Alice");
+        let b = device(&mut conn, "Bob");
+        let backdate = |conn: &Connection, owner: &DeviceInfo, at: i64| {
+            conn.execute(
+                "UPDATE contacts SET created_at = ?2 WHERE owner = ?1",
+                params![owner.endpoint_id.to_string(), at],
+            )
+            .unwrap();
+        };
+        let date = |conn: &Connection, d: &DeviceInfo| {
+            list_contacts(conn, &d.endpoint_id).unwrap()[0].created_at
+        };
+
+        add_contact(&mut conn, &a.endpoint_id, &b.device_id).unwrap();
+        backdate(&conn, &a, 100);
+        assert_eq!((date(&conn, &a), date(&conn, &b)), (Some(100), Some(100)));
+
+        add_contact(&mut conn, &b.endpoint_id, &a.device_id).unwrap();
+        backdate(&conn, &b, 200);
+        assert_eq!((date(&conn, &a), date(&conn, &b)), (Some(200), Some(200)));
+
+        // Adding someone again doesn't reset the date.
+        add_contact(&mut conn, &a.endpoint_id, &b.device_id).unwrap();
+        assert_eq!(date(&conn, &a), Some(200));
     }
 
     #[test]

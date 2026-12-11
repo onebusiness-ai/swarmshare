@@ -15,9 +15,10 @@ use eframe::egui::{
     Stroke, TextStyle, Ui, vec2,
 };
 use iroh::SecretKey;
-use swarmshare_proto::api::{Contact, ContactState};
+use swarmshare_proto::api::{Contact, ContactState, MAX_DEVICE_NAME};
 
 use crate::{
+    book,
     engine::{self, Command, Handle, Snapshot, Status, TransferState},
     get::{self, Phase},
 };
@@ -143,6 +144,14 @@ enum Page {
     Settings,
 }
 
+/// The group editor's contents.
+struct GroupEdit {
+    /// The group being changed; `None` for a new one.
+    original: Option<String>,
+    name: String,
+    members: BTreeSet<String>,
+}
+
 struct App {
     #[cfg(feature = "dev-screenshot")]
     shot: dev::Shot,
@@ -151,6 +160,11 @@ struct App {
     files: Vec<PathBuf>,
     recipients: BTreeSet<String>,
     add_contact: String,
+    add_contact_name: String,
+    /// The contact being renamed (Device ID) and the text so far.
+    edit_contact: Option<(String, String)>,
+    edit_group: Option<GroupEdit>,
+    confirm_delete_group: Option<String>,
     rename: Option<String>,
     confirm_remove: Option<String>,
 }
@@ -165,6 +179,10 @@ impl App {
             files: Vec::new(),
             recipients: BTreeSet::new(),
             add_contact: String::new(),
+            add_contact_name: String::new(),
+            edit_contact: None,
+            edit_group: dev_group(),
+            confirm_delete_group: None,
             rename: None,
             confirm_remove: None,
         }
@@ -269,6 +287,18 @@ fn dev_page() -> Option<Page> {
         "contacts" => Page::Contacts,
         "settings" => Page::Settings,
         _ => Page::Send,
+    })
+}
+
+/// Opens the group editor for screenshots: SWARMSHARE_DEV_GROUP=<name>.
+fn dev_group() -> Option<GroupEdit> {
+    if !cfg!(feature = "dev-screenshot") {
+        return None;
+    }
+    Some(GroupEdit {
+        original: None,
+        name: std::env::var("SWARMSHARE_DEV_GROUP").ok()?,
+        members: BTreeSet::new(),
     })
 }
 
@@ -477,8 +507,16 @@ fn eta(remaining: u64, rate: f64) -> String {
     }
 }
 
-fn contact_label(c: &Contact) -> String {
-    c.name.clone().unwrap_or_else(|| c.device_id.clone())
+fn people(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "contact" } else { "contacts" })
+}
+
+/// "Ann, Bob, Cy and 4 more"; the full list when it's short.
+fn name_list(names: &[String]) -> String {
+    match names.len() {
+        0..=4 => names.join(", "),
+        n => format!("{} and {} more", names[..3].join(", "), n - 3),
+    }
 }
 
 // ---------- sidebar ----------
@@ -695,10 +733,43 @@ impl App {
             });
         } else {
             card(ui, |ui| {
+                let groups = snap.book.groups();
+                if !groups.is_empty() {
+                    ui.label(RichText::new("Groups").small().color(FAINT));
+                    ui.horizontal_wrapped(|ui| {
+                        for g in groups {
+                            // Picking a group ticks its contacts below, so it's always
+                            // clear who gets the files, and anyone can be left out.
+                            let ids: Vec<&String> = mutual
+                                .iter()
+                                .map(|c| &c.device_id)
+                                .filter(|id| g.members.contains(*id))
+                                .collect();
+                            let on = !ids.is_empty()
+                                && ids.iter().all(|id| self.recipients.contains(*id));
+                            let text = if ids.is_empty() {
+                                format!("{} · nobody connected", g.name)
+                            } else {
+                                format!("{} · {}", g.name, ids.len())
+                            };
+                            if chip(ui, &text, on).clicked() {
+                                for id in ids {
+                                    if on {
+                                        self.recipients.remove(id);
+                                    } else {
+                                        self.recipients.insert(id.clone());
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Contacts").small().color(FAINT));
+                }
                 ui.horizontal_wrapped(|ui| {
                     for c in &mutual {
                         let on = self.recipients.contains(&c.device_id);
-                        if chip(ui, &contact_label(c), on).clicked() {
+                        if chip(ui, snap.book.label(c), on).clicked() {
                             if !on {
                                 self.recipients.insert(c.device_id.clone());
                             } else {
@@ -728,7 +799,7 @@ impl App {
                 let hint = if self.files.is_empty() {
                     "Add a file to send."
                 } else {
-                    "Pick at least one contact."
+                    "Pick at least one contact or group."
                 };
                 ui.label(RichText::new(hint).color(FAINT));
             }
@@ -775,8 +846,10 @@ impl App {
                             ui.horizontal(|ui| {
                                 if !to.is_empty() {
                                     ui.label(
-                                        RichText::new(format!("To {}", to.join(", "))).color(MUTED),
-                                    );
+                                        RichText::new(format!("To {}", name_list(&to)))
+                                            .color(MUTED),
+                                    )
+                                    .on_hover_text(to.join("\n"));
                                     ui.label(RichText::new("·").color(FAINT));
                                 }
                                 ui.label(status);
@@ -830,7 +903,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&o.from_name).strong().color(CYAN));
+                            ui.label(RichText::new(snap.offer_sender(o)).strong().color(CYAN));
                             ui.label(RichText::new("wants to send you").color(MUTED));
                         });
                         ui.horizontal(|ui| {
@@ -982,17 +1055,27 @@ impl App {
                         .desired_width(300.0)
                         .margin(Margin::symmetric(10, 8)),
                 );
-                let submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let name = ui.add(
+                    egui::TextEdit::singleline(&mut self.add_contact_name)
+                        .hint_text("Name (optional)")
+                        .char_limit(MAX_DEVICE_NAME)
+                        .desired_width(180.0)
+                        .margin(Margin::symmetric(10, 8)),
+                );
+                let submit = (edit.lost_focus() || name.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let has = !self.add_contact.trim().is_empty();
                 if (primary(ui, "Add", has) || submit) && has {
-                    self.engine
-                        .send(Command::AddContact(self.add_contact.trim().to_owned()));
-                    self.add_contact.clear();
+                    self.engine.send(Command::AddContact {
+                        device_id: std::mem::take(&mut self.add_contact).trim().to_owned(),
+                        name: std::mem::take(&mut self.add_contact_name),
+                    });
                 }
             });
             if let Some(d) = &snap.device {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Yours is").small().color(FAINT));
+                    ui.label(RichText::new("You are").small().color(FAINT));
+                    ui.label(RichText::new(&d.name).strong());
                     ui.label(
                         RichText::new(&d.device_id)
                             .font(FontId::monospace(13.0))
@@ -1015,9 +1098,12 @@ impl App {
         if !incoming.is_empty() {
             section(ui, "Wants to connect with you");
             for c in incoming {
-                self.contact_row(ui, c, |this, ui| {
+                self.contact_row(ui, snap, c, |this, ui| {
                     if primary(ui, "Accept", true) {
-                        this.engine.send(Command::AddContact(c.device_id.clone()));
+                        this.engine.send(Command::AddContact {
+                            device_id: c.device_id.clone(),
+                            name: String::new(),
+                        });
                     }
                     if secondary(ui, "Decline") {
                         this.engine
@@ -1025,6 +1111,9 @@ impl App {
                     }
                 });
             }
+        }
+        if !snap.book.groups().is_empty() || snap.mutual_contacts().next().is_some() {
+            self.groups_section(ui, snap);
         }
         section(ui, "Your contacts");
         if mutual.is_empty() {
@@ -1035,7 +1124,7 @@ impl App {
             });
         }
         for c in mutual {
-            self.contact_row(ui, c, |this, ui| {
+            self.contact_row(ui, snap, c, |this, ui| {
                 if this.confirm_remove.as_deref() == Some(&c.device_id) {
                     if danger(ui, "Remove for good") {
                         this.engine
@@ -1045,29 +1134,47 @@ impl App {
                     if secondary(ui, "Keep") {
                         this.confirm_remove = None;
                     }
-                } else if secondary(ui, "Remove") {
-                    this.confirm_remove = Some(c.device_id.clone());
+                } else {
+                    if secondary(ui, "Remove") {
+                        this.confirm_remove = Some(c.device_id.clone());
+                    }
+                    this.rename_button(ui, snap, c);
                 }
             });
         }
         if !outgoing.is_empty() {
             section(ui, "Waiting for them to add you");
             for c in outgoing {
-                self.contact_row(ui, c, |this, ui| {
+                self.contact_row(ui, snap, c, |this, ui| {
                     if secondary(ui, "Cancel request") {
                         this.engine
                             .send(Command::RemoveContact(c.device_id.clone()));
                     }
+                    this.rename_button(ui, snap, c);
                 });
             }
         }
     }
 
-    fn contact_row(&mut self, ui: &mut Ui, c: &Contact, actions: impl FnOnce(&mut Self, &mut Ui)) {
+    fn rename_button(&mut self, ui: &mut Ui, snap: &Snapshot, c: &Contact) {
+        if secondary(ui, "Edit name") {
+            let current = snap.book.name(&c.device_id).unwrap_or_default();
+            self.edit_contact = Some((c.device_id.clone(), current.to_owned()));
+        }
+    }
+
+    fn contact_row(
+        &mut self,
+        ui: &mut Ui,
+        snap: &Snapshot,
+        c: &Contact,
+        actions: impl FnOnce(&mut Self, &mut Ui),
+    ) {
+        let label = snap.book.label(c);
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                let initial = contact_label(c)
+                let initial = label
                     .chars()
                     .next()
                     .unwrap_or('?')
@@ -1081,17 +1188,229 @@ impl App {
                     FontId::proportional(16.0),
                     VIOLET,
                 );
+                if self
+                    .edit_contact
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &c.device_id)
+                {
+                    self.contact_name_editor(ui, c);
+                    return;
+                }
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(c.name.as_deref().unwrap_or("Pending")).strong());
+                    let named = snap.book.name(&c.device_id).is_some();
+                    ui.horizontal(|ui| {
+                        if named || c.name.is_some() {
+                            ui.label(RichText::new(label).strong());
+                        } else {
+                            ui.label(RichText::new("Pending").strong());
+                        }
+                        // Their device's own name stays visible next to yours for them.
+                        if named && let Some(own) = &c.name {
+                            ui.label(RichText::new(own).color(MUTED));
+                        }
+                    });
                     ui.label(
                         RichText::new(&c.device_id)
                             .font(FontId::monospace(13.0))
                             .color(FAINT),
                     );
+                    if let Some(since) = book::since(c) {
+                        ui.label(RichText::new(since).small().color(FAINT))
+                            .on_hover_text(book::since_exact(c).unwrap_or_default());
+                    }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| actions(self, ui));
             });
         });
+    }
+
+    fn contact_name_editor(&mut self, ui: &mut Ui, c: &Contact) {
+        let Some((_, text)) = &mut self.edit_contact else {
+            return;
+        };
+        let edit = ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(c.name.as_deref().unwrap_or("Friendly name"))
+                .char_limit(MAX_DEVICE_NAME)
+                .desired_width(260.0)
+                .margin(Margin::symmetric(10, 8)),
+        );
+        let name = text.clone();
+        let (enter, escape) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if primary(ui, "Save", true) || (edit.lost_focus() && enter) {
+            self.engine.send(Command::SetContactName {
+                device_id: c.device_id.clone(),
+                name,
+            });
+            self.edit_contact = None;
+        } else if secondary(ui, "Cancel") || escape {
+            self.edit_contact = None;
+        }
+        edit.on_hover_text("Only you see this name. Leave it empty to use their device's name.");
+    }
+
+    fn groups_section(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        section(ui, "Groups");
+        if self.edit_group.is_some() {
+            self.group_editor(ui, snap);
+        } else {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Send to several contacts at once. Only you see your groups.",
+                        )
+                        .color(MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary(ui, "New group") {
+                            self.edit_group = Some(GroupEdit {
+                                original: None,
+                                name: String::new(),
+                                members: BTreeSet::new(),
+                            });
+                        }
+                    });
+                });
+            });
+        }
+        let editing = self.edit_group.as_ref().and_then(|e| e.original.clone());
+        for g in snap.book.groups() {
+            if editing.as_ref() == Some(&g.name) {
+                continue;
+            }
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let names: Vec<String> =
+                        g.members.iter().map(|id| snap.contact_name(id)).collect();
+                    let connected = snap
+                        .mutual_contacts()
+                        .filter(|c| g.members.contains(&c.device_id))
+                        .count();
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&g.name).strong());
+                            ui.label(RichText::new(people(g.members.len())).color(FAINT));
+                            if connected < g.members.len() {
+                                let n = g.members.len() - connected;
+                                ui.label(RichText::new(format!("{n} not connected")).color(WARN));
+                            }
+                        });
+                        let list = if names.is_empty() {
+                            "Nobody yet".to_owned()
+                        } else {
+                            name_list(&names)
+                        };
+                        ui.label(RichText::new(list).color(MUTED))
+                            .on_hover_text(names.join("\n"));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.confirm_delete_group.as_ref() == Some(&g.name) {
+                            if danger(ui, "Delete group") {
+                                self.engine.send(Command::DeleteGroup(g.name.clone()));
+                                self.confirm_delete_group = None;
+                            }
+                            if secondary(ui, "Keep") {
+                                self.confirm_delete_group = None;
+                            }
+                            return;
+                        }
+                        if secondary(ui, "Delete") {
+                            self.confirm_delete_group = Some(g.name.clone());
+                        }
+                        if secondary(ui, "Edit") {
+                            self.edit_group = Some(GroupEdit {
+                                original: Some(g.name.clone()),
+                                name: g.name.clone(),
+                                members: g.members.clone(),
+                            });
+                        }
+                        if connected > 0 && secondary(ui, "Send files") {
+                            self.recipients = snap
+                                .mutual_contacts()
+                                .map(|c| c.device_id.clone())
+                                .filter(|id| g.members.contains(id))
+                                .collect();
+                            self.page = Page::Send;
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    fn group_editor(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        let Some(mut e) = self.edit_group.take() else {
+            return;
+        };
+        let mut open = true;
+        card(ui, |ui| {
+            let title = if e.original.is_some() {
+                "Edit group"
+            } else {
+                "New group"
+            };
+            ui.label(RichText::new(title).strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut e.name)
+                    .hint_text("Group name, e.g. Family")
+                    .char_limit(MAX_DEVICE_NAME)
+                    .desired_width(300.0)
+                    .margin(Margin::symmetric(10, 8)),
+            );
+            ui.label(RichText::new("Who's in it?").small().color(FAINT));
+            ui.horizontal_wrapped(|ui| {
+                // Members you're no longer connected with are listed too, so they can be
+                // taken out.
+                let mut ids: Vec<String> = snap
+                    .mutual_contacts()
+                    .map(|c| c.device_id.clone())
+                    .collect();
+                for id in &e.members {
+                    if !ids.contains(id) {
+                        ids.push(id.clone());
+                    }
+                }
+                for id in ids {
+                    let on = e.members.contains(&id);
+                    if chip(ui, &snap.contact_name(&id), on).clicked() && !e.members.remove(&id) {
+                        e.members.insert(id);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let name = e.name.trim();
+                let taken = snap.book.group(name).is_some_and(|g| {
+                    e.original
+                        .as_ref()
+                        .is_none_or(|o| o.to_lowercase() != g.name.to_lowercase())
+                });
+                let ready = !name.is_empty() && !taken && !e.members.is_empty();
+                if primary(ui, "Save", ready) {
+                    self.engine.send(Command::SaveGroup {
+                        original: e.original.clone(),
+                        name: name.to_owned(),
+                        members: e.members.clone(),
+                    });
+                    open = false;
+                }
+                if secondary(ui, "Cancel") {
+                    open = false;
+                }
+                if taken {
+                    ui.label(RichText::new("You already have a group with this name.").color(WARN));
+                }
+            });
+        });
+        if open {
+            self.edit_group = Some(e);
+        }
     }
 
     fn settings_page(&mut self, ui: &mut Ui, snap: &Snapshot) {
