@@ -7,6 +7,7 @@
 //! The [`api`] module holds the coordinator's HTTP API types and request signing.
 
 pub mod api;
+pub mod release;
 
 use std::{fmt, str::FromStr};
 

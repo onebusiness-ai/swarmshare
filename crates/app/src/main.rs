@@ -14,6 +14,7 @@ mod get;
 mod gui;
 mod net;
 mod send;
+mod update;
 
 use std::{
     collections::BTreeSet,
@@ -97,6 +98,12 @@ enum Command {
         #[command(subcommand)]
         action: Option<GroupsCmd>,
     },
+    /// Update SwarmShare to the newest version.
+    Update {
+        /// Only download it; it installs the next time the app opens.
+        #[arg(long)]
+        download_only: bool,
+    },
     /// Share a file with contacts. Runs until Ctrl-C.
     Send {
         path: PathBuf,
@@ -169,6 +176,7 @@ enum GroupsCmd {
 }
 
 fn main() -> Result<()> {
+    update::init();
     let wants_gui = std::env::args_os().len() == 1 && gui::available();
     if !wants_gui {
         attach_console();
@@ -193,9 +201,21 @@ fn main() -> Result<()> {
             show_error("SwarmShare is already open.");
             return Ok(());
         }
+        update::cleanup();
+        // Downloaded while the app was last open.
+        if update::has_pending(&data_dir) {
+            match update::apply(&data_dir) {
+                Ok(_) => {
+                    drop(lock); // the new one needs it
+                    return update::relaunch();
+                }
+                // The app shows this in Settings; meanwhile the current version runs.
+                Err(e) => warn!("{e:#}"),
+            }
+        }
         let key = net::load_or_create_key(&data_dir)?;
         let cfg = engine::Config {
-            data_dir,
+            data_dir: data_dir.clone(),
             coordinator: cli.coordinator.clone(),
             registration_token: cli.registration_token.clone(),
             relay: cli.relay.clone(),
@@ -203,7 +223,15 @@ fn main() -> Result<()> {
         // The window must own the main thread (macOS requires it); the engine runs on
         // the runtime's worker threads.
         match gui::run(rt.handle().clone(), cfg, key) {
-            Ok(()) => return Ok(()),
+            Ok(false) => return Ok(()),
+            Ok(true) => {
+                if let Err(e) = update::apply(&data_dir) {
+                    show_error(&format!("{e:#}"));
+                }
+                // Even if that failed: they asked for a restart, so come back.
+                drop(lock);
+                return update::relaunch();
+            }
             Err(e) => {
                 attach_console();
                 show_error(&format!(
@@ -348,6 +376,20 @@ async fn run_cli(cli: Cli) -> Result<()> {
                         Ok(())
                     })?;
                     println!("Removed. Neither device can send to the other any more.");
+                }
+            }
+        }
+        Some(Command::Update { download_only }) => {
+            let base = Registration::load(&data_dir)?
+                .map_or_else(|| cli.coordinator.clone(), |r| r.coordinator);
+            match update::fetch(&base, &data_dir, true).await? {
+                None => println!("SwarmShare {} is the latest version.", update::VERSION),
+                Some(version) if download_only => println!(
+                    "Version {version} is downloaded. It installs the next time the app opens."
+                ),
+                Some(_) => {
+                    let version = update::apply(&data_dir)?;
+                    println!("Updated to {version}. If the app is open, restart it.");
                 }
             }
         }

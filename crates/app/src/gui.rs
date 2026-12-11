@@ -5,7 +5,10 @@
 use std::{
     collections::BTreeSet,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -21,6 +24,7 @@ use crate::{
     book,
     engine::{self, Command, Handle, Snapshot, Status, TransferState},
     get::{self, Phase},
+    update,
 };
 
 // Palette, from crates/server/web/index.html.
@@ -52,7 +56,10 @@ pub fn available() -> bool {
 }
 
 /// Opens the window and runs until it is closed.
-pub fn run(rt: tokio::runtime::Handle, cfg: engine::Config, key: SecretKey) -> Result<()> {
+/// Shows the window until it is closed. Returns whether to restart into an update.
+pub fn run(rt: tokio::runtime::Handle, cfg: engine::Config, key: SecretKey) -> Result<bool> {
+    let restart = Arc::new(AtomicBool::new(false));
+    let restart_flag = restart.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SwarmShare")
@@ -79,10 +86,11 @@ pub fn run(rt: tokio::runtime::Handle, cfg: engine::Config, key: SecretKey) -> R
             apply_theme(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let engine = engine::start(&rt, cfg, key, Arc::new(move || ctx.request_repaint()));
-            Ok(Box::new(App::new(engine)))
+            Ok(Box::new(App::new(engine, restart_flag)))
         }),
     )
-    .map_err(|e| anyhow::anyhow!("could not open the SwarmShare window: {e}"))
+    .map_err(|e| anyhow::anyhow!("could not open the SwarmShare window: {e}"))?;
+    Ok(restart.load(Ordering::SeqCst))
 }
 
 fn apply_theme(ctx: &egui::Context) {
@@ -167,10 +175,14 @@ struct App {
     confirm_delete_group: Option<String>,
     rename: Option<String>,
     confirm_remove: Option<String>,
+    /// Set when the app should come back, updated, after closing.
+    restart: Arc<AtomicBool>,
+    /// The update version whose banner was closed.
+    update_later: Option<String>,
 }
 
 impl App {
-    fn new(engine: Handle) -> Self {
+    fn new(engine: Handle, restart: Arc<AtomicBool>) -> Self {
         Self {
             #[cfg(feature = "dev-screenshot")]
             shot: dev::Shot::from_env(),
@@ -185,6 +197,8 @@ impl App {
             confirm_delete_group: None,
             rename: None,
             confirm_remove: None,
+            restart,
+            update_later: None,
         }
     }
 }
@@ -230,6 +244,7 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(36, 28)),
             )
             .show(ui, |ui| {
+                self.update_banner(ui, &snap);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -271,6 +286,9 @@ impl eframe::App for App {
             {
                 self.shot.accepted = true;
                 self.engine.send(Command::Accept(o.id.clone()));
+            }
+            if std::env::var_os("SWARMSHARE_DEV_RESTART").is_some() && snap.update.ready.is_some() {
+                self.restart_into_update(ui.ctx());
             }
             self.shot.tick(ui.ctx());
         }
@@ -1413,6 +1431,83 @@ impl App {
         }
     }
 
+    fn restart_into_update(&mut self, ctx: &egui::Context) {
+        self.restart.store(true, Ordering::SeqCst);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn update_banner(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        let Some(version) = &snap.update.ready else {
+            return;
+        };
+        if self.update_later.as_ref() == Some(version) {
+            return;
+        }
+        Frame::new()
+            .fill(CYAN.gamma_multiply(0.10))
+            .stroke(Stroke::new(1.0, CYAN.gamma_multiply(0.5)))
+            .corner_radius(14)
+            .inner_margin(Margin::symmetric(18, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().min(820.0 - 36.0));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("Version {version} is ready")).strong());
+                        let busy = snap
+                            .transfers
+                            .iter()
+                            .any(|t| t.state == TransferState::Running);
+                        let text = if busy {
+                            "Your downloads continue after the restart."
+                        } else {
+                            "It also installs by itself next time you open SwarmShare."
+                        };
+                        ui.label(RichText::new(text).small().color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary(ui, "Restart now", true) {
+                            self.restart_into_update(ui.ctx());
+                        }
+                        if secondary(ui, "Later") {
+                            self.update_later = Some(version.clone());
+                        }
+                    });
+                });
+            });
+        ui.add_space(14.0);
+    }
+
+    fn updates_card(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        let u = &snap.update;
+        card(ui, |ui| {
+            ui.label(RichText::new("Updates").strong());
+            let (text, color) = match (&u.ready, &u.outcome) {
+                _ if u.checking => ("Checking for updates…".to_owned(), MUTED),
+                (Some(v), _) => (format!("Version {v} is ready to install."), OK),
+                (None, Some(Ok(()))) => ("You have the latest version.".to_owned(), MUTED),
+                (None, Some(Err(e))) => (format!("Couldn't update: {e}"), ERR),
+                (None, None) => (format!("You have version {}.", update::VERSION), MUTED),
+            };
+            ui.label(RichText::new(text).color(color));
+            let mut auto = u.auto;
+            if ui
+                .checkbox(&mut auto, "Download updates automatically")
+                .changed()
+            {
+                self.engine.send(Command::SetAutoUpdate(auto));
+            }
+            ui.horizontal(|ui| {
+                if u.ready.is_some() {
+                    if primary(ui, "Restart now", true) {
+                        self.restart_into_update(ui.ctx());
+                    }
+                } else if !u.checking && secondary(ui, "Check now") {
+                    self.engine.send(Command::CheckForUpdate);
+                }
+            });
+        });
+    }
+
     fn settings_page(&mut self, ui: &mut Ui, snap: &Snapshot) {
         page_title(
             ui,
@@ -1427,11 +1522,11 @@ impl App {
                     .small()
                     .color(FAINT),
             );
-            let current = snap
-                .device
-                .as_ref()
-                .map(|d| d.name.clone())
-                .unwrap_or_default();
+            // The name isn't known until the device has connected for the first time.
+            let Some(current) = snap.device.as_ref().map(|d| d.name.clone()) else {
+                ui.label(RichText::new("Connecting…").color(MUTED));
+                return;
+            };
             let name = self.rename.get_or_insert_with(|| current.clone());
             ui.horizontal(|ui| {
                 ui.add(
@@ -1440,7 +1535,7 @@ impl App {
                         .margin(Margin::symmetric(10, 8)),
                 );
                 let changed = name.trim() != current && !name.trim().is_empty();
-                if primary(ui, "Save", changed && snap.device.is_some()) {
+                if primary(ui, "Save", changed) {
                     self.engine.send(Command::Rename(name.trim().to_owned()));
                 }
             });
@@ -1475,6 +1570,10 @@ impl App {
                 }
             });
         });
+
+        if update::supported() {
+            self.updates_card(ui, snap);
+        }
 
         card(ui, |ui| {
             ui.label(RichText::new("About").strong());
