@@ -61,6 +61,8 @@ pub fn available() -> bool {
 /// Opens the window and runs until it is closed.
 /// Shows the window until it is closed. Returns whether to restart into an update.
 pub fn run(rt: tokio::runtime::Handle, cfg: engine::Config, key: SecretKey) -> Result<bool> {
+    // Contacts would see this device drop out while the window is in the background.
+    let _awake = crate::awake::keep_awake();
     let restart = Arc::new(AtomicBool::new(false));
     let restart_flag = restart.clone();
     let options = eframe::NativeOptions {

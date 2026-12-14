@@ -45,6 +45,12 @@ fn role(can_edit: bool) -> &'static str {
     }
 }
 
+/// Received out of everything waiting, while anything is.
+fn fraction(f: &FolderView) -> Option<f32> {
+    (f.waiting > 0 && f.total > 0 && !f.removed && f.error.is_none())
+        .then(|| f.received.min(f.total) as f32 / f.total as f32)
+}
+
 fn status(f: &FolderView) -> (String, Color32) {
     if f.removed {
         return (
@@ -56,7 +62,17 @@ fn status(f: &FolderView) -> (String, Color32) {
         return (e.clone(), ERR);
     }
     if let Some(b) = &f.busy {
-        return (format!("{b}…"), CYAN);
+        return (
+            format!(
+                "{b}… · {} of {} · {} left · {}/s{}",
+                human(f.received),
+                human(f.total),
+                get::files(f.waiting as u32),
+                get::human(f.rate),
+                eta(f.total.saturating_sub(f.received), f.rate)
+            ),
+            CYAN,
+        );
     }
     if f.waiting > 0 {
         return (
@@ -238,6 +254,14 @@ impl App {
                     "This computer stops receiving changes. Its files stay here."
                 };
                 ui.label(RichText::new(text).small().color(WARN));
+            }
+            if let Some(done) = fraction(f) {
+                ui.add(
+                    egui::ProgressBar::new(done)
+                        .desired_height(8.0)
+                        .corner_radius(4)
+                        .fill(if f.busy.is_some() { CYAN } else { FAINT }),
+                );
             }
             let (text, color) = status(f);
             ui.label(RichText::new(text).small().color(color));

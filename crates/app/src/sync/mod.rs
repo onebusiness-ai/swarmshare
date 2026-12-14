@@ -111,6 +111,53 @@ struct Slot {
     busy: Option<String>,
     skipped: usize,
     last_scan: Option<Instant>,
+    progress: Progress,
+}
+
+/// How far receiving has come since the folder last had nothing waiting.
+#[derive(Debug, Default)]
+struct Progress {
+    /// Sizes of the files written so far.
+    applied: u64,
+    /// Bytes of the file being received now.
+    current: u64,
+    /// Recent (time, bytes done), for the speed.
+    samples: VecDeque<(Instant, u64)>,
+}
+
+/// The speed is measured over this long.
+const RATE_WINDOW: Duration = Duration::from_secs(5);
+
+impl Progress {
+    fn done(&self) -> u64 {
+        self.applied + self.current
+    }
+
+    /// Bytes per second over the last few seconds.
+    fn rate(&mut self, now: Instant) -> f64 {
+        let done = self.done();
+        if self
+            .samples
+            .back()
+            .is_none_or(|(t, _)| now.duration_since(*t) >= Duration::from_millis(250))
+        {
+            self.samples.push_back((now, done));
+        }
+        while self.samples.len() > 2
+            && self
+                .samples
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t) > RATE_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        match self.samples.front() {
+            Some((t, d)) if now.duration_since(*t) >= Duration::from_millis(500) => {
+                done.saturating_sub(*d) as f64 / now.duration_since(*t).as_secs_f64()
+            }
+            _ => 0.0,
+        }
+    }
 }
 
 struct Peer {
@@ -142,6 +189,12 @@ pub struct FolderView {
     pub bytes: u64,
     pub waiting: usize,
     pub waiting_bytes: u64,
+    /// Received since the folder last had nothing waiting, out of `total` (files written
+    /// meanwhile plus everything still waiting).
+    pub received: u64,
+    pub total: u64,
+    /// Bytes per second while receiving.
+    pub rate: f64,
     pub error: Option<String>,
     pub busy: Option<String>,
     pub not_shared: usize,
@@ -299,12 +352,19 @@ impl Folders {
     // ----- what the window asks for -----
 
     pub fn view(&self) -> (Vec<FolderView>, Vec<InviteView>) {
-        let st = self.lock();
+        let mut guard = self.lock();
         let me = self.me();
+        let now = Instant::now();
+        let st = &mut *guard;
+        let peers = &st.peers;
         let mut folders: Vec<FolderView> = st
             .folders
-            .values()
+            .values_mut()
             .map(|s| {
+                if s.folder.needed.is_empty() {
+                    s.progress = Progress::default();
+                }
+                let rate = s.progress.rate(now);
                 let f = &s.folder;
                 let m = &f.membership;
                 let (mut files, mut bytes) = (0, 0);
@@ -323,7 +383,7 @@ impl Folders {
                     })
                     .sum();
                 let connected = |d: &PublicKey| {
-                    *d == me || st.peers.get(d).is_some_and(|p| p.has.contains_key(&f.id))
+                    *d == me || peers.get(d).is_some_and(|p| p.has.contains_key(&f.id))
                 };
                 let members = std::iter::once(MemberView {
                     device: m.owner,
@@ -350,6 +410,9 @@ impl Folders {
                     bytes,
                     waiting: f.needed.len(),
                     waiting_bytes,
+                    received: s.progress.done(),
+                    total: s.progress.applied + waiting_bytes,
+                    rate,
                     error: s.error.clone(),
                     busy: s.busy.clone(),
                     not_shared: s.ignored.len(),
@@ -1347,7 +1410,9 @@ impl Folders {
                     s.busy = Some(format!("Receiving {path}"));
                 }
                 self.repaint();
-                let incoming = self.fetch(id, &root, *size, blocks, sources).await?;
+                let fetched = self.fetch(id, &root, *size, blocks, sources).await;
+                self.progress(id, |p| p.current = 0);
+                let incoming = fetched?;
                 // Still wanted? A newer version may have come in meanwhile.
                 let current = self
                     .lock()
@@ -1383,6 +1448,9 @@ impl Folders {
             return Ok(false);
         }
         s.folder.needed.remove(path);
+        if let RecordKind::File { size, .. } = needed.record.kind {
+            s.progress.applied += size;
+        }
         s.folder.applied(needed.signed, needed.record);
         match new_stat {
             Some(stat) => s.folder.stats.insert(path.to_owned(), stat),
@@ -1411,6 +1479,7 @@ impl Folders {
                     let data: Vec<u8> =
                         AbortOnDrop::join(inflight.pop_front().expect("full")).await?;
                     incoming.write(&data)?;
+                    self.received(id, data.len());
                 }
                 let len = RecordKind::block_len(size, i);
                 let (this, sources, hash) = (self.clone(), sources.clone(), *hash);
@@ -1419,7 +1488,9 @@ impl Folders {
                 })));
             }
             while let Some(h) = inflight.pop_front() {
-                incoming.write(&AbortOnDrop::join(h).await?)?;
+                let data = AbortOnDrop::join(h).await?;
+                incoming.write(&data)?;
+                self.received(id, data.len());
             }
             Ok(())
         }
@@ -1431,6 +1502,18 @@ impl Folders {
                 Err(e)
             }
         }
+    }
+
+    fn progress(&self, id: FolderId, f: impl FnOnce(&mut Progress)) {
+        if let Some(s) = self.lock().folders.get_mut(&id) {
+            f(&mut s.progress);
+        }
+    }
+
+    /// A block of the file being received is written.
+    fn received(&self, id: FolderId, len: usize) {
+        self.progress(id, |p| p.current += len as u64);
+        self.repaint();
     }
 
     async fn block(
@@ -1486,6 +1569,7 @@ impl Slot {
             busy: None,
             skipped: 0,
             last_scan: None,
+            progress: Progress::default(),
         }
     }
 }
@@ -1555,6 +1639,25 @@ mod tests {
     use iroh::protocol::Router;
 
     use super::*;
+
+    #[test]
+    fn speed_is_measured_over_the_last_few_seconds() {
+        let mut p = Progress::default();
+        let t0 = Instant::now();
+        assert_eq!(p.rate(t0), 0.0);
+        p.current = 4_000_000;
+        // Too soon to tell.
+        assert_eq!(p.rate(t0 + Duration::from_millis(300)), 0.0);
+        let r = p.rate(t0 + Duration::from_secs(2));
+        assert!((r - 2_000_000.0).abs() < 1.0, "{r}");
+        // A stall shows as a falling speed once the old samples age out.
+        p.applied = 4_000_000;
+        p.current = 0;
+        for s in 3..=12 {
+            p.rate(t0 + Duration::from_secs(s));
+        }
+        assert_eq!(p.rate(t0 + Duration::from_secs(13)), 0.0);
+    }
     use crate::test_util::{local_addr, local_endpoint};
 
     struct Device {

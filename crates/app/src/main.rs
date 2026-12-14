@@ -6,6 +6,7 @@
 // menu. Command-line use re-attaches to the calling terminal (see `attach_console`).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod awake;
 mod book;
 mod coordinator;
 mod engine;
