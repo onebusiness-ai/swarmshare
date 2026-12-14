@@ -133,7 +133,6 @@ pub struct FolderView {
     pub id: FolderId,
     pub name: String,
     pub root: PathBuf,
-    pub owner: PublicKey,
     pub mine: bool,
     pub can_edit: bool,
     pub removed: bool,
@@ -253,6 +252,11 @@ impl Folders {
         self.0.key.public()
     }
 
+    /// This device.
+    pub fn id(&self) -> PublicKey {
+        self.me()
+    }
+
     fn repaint(&self) {
         (self.0.repaint)();
     }
@@ -322,7 +326,6 @@ impl Folders {
                     id: f.id,
                     name: m.name.clone(),
                     root: f.root.clone(),
-                    owner: m.owner,
                     mine: m.owner == me,
                     can_edit: m.can_edit(&me),
                     removed: f.removed,
@@ -338,7 +341,7 @@ impl Folders {
                 }
             })
             .collect();
-        folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        folders.sort_by_key(|a| a.name.to_lowercase());
         let invites = st
             .invites
             .iter()
@@ -779,9 +782,10 @@ impl Folders {
                 }
                 // A folder newly in common: say so, so the peer asks for this side's changes too.
                 let mine = |f: &FolderId| st.folders.get(f).is_some_and(|s| !s.folder.removed);
-                let new_in_common = st.peers.get(&peer).is_some_and(|p| {
-                    has.keys().any(|f| mine(f) && !p.has.contains_key(f))
-                });
+                let new_in_common = st
+                    .peers
+                    .get(&peer)
+                    .is_some_and(|p| has.keys().any(|f| mine(f) && !p.has.contains_key(f)));
                 if new_in_common {
                     let _ = out.send(self.hello_for(&st, &peer));
                 }

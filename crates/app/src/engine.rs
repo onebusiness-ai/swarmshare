@@ -32,7 +32,9 @@ use crate::{
     coordinator::{self, Coordinator, Gate, Registration},
     get, net,
     screen::{self, Screen},
-    send, update,
+    send,
+    sync::{self as folders, Folders},
+    update,
 };
 
 const POLL_EVERY: Duration = Duration::from_secs(10);
@@ -202,6 +204,8 @@ pub struct Handle {
     shutdown: mpsc::UnboundedSender<Shutdown>,
     /// Screen sharing, which the window talks to directly to stay responsive.
     pub screen: Screen,
+    /// Replicated folders, likewise.
+    pub folders: Folders,
 }
 
 impl Handle {
@@ -243,18 +247,31 @@ pub fn start(
     let screen = Screen::new(gate.clone(), repaint.clone(), move |text, error| {
         let _ = notices.send(Event::Notice(text, error));
     });
+    let notices = events.clone();
+    let folders = Folders::new(
+        key.clone(),
+        cfg.data_dir.clone(),
+        gate.clone(),
+        repaint.clone(),
+        move |text, error| {
+            let _ = notices.send(Event::Notice(text, error));
+        },
+    );
     let handle = Handle {
         snapshot: snapshot.clone(),
         tx,
         shutdown,
         screen: screen.clone(),
+        folders: folders.clone(),
     };
     let inputs = Inputs {
         commands: rx,
         shutdown: shutdown_rx,
         events: event_rx,
     };
-    let engine = Engine::new(cfg, key, &saved, snapshot, repaint, events, gate, screen);
+    let engine = Engine::new(
+        cfg, key, &saved, snapshot, repaint, events, gate, screen, folders,
+    );
     rt.spawn(async move {
         run(engine, saved, inputs).await;
     });
@@ -368,6 +385,7 @@ struct Engine {
     events: mpsc::UnboundedSender<Event>,
     gate: Gate,
     screen: Screen,
+    folders: Folders,
     reg: Option<Registration>,
     net: Option<Net>,
     download_dir: PathBuf,
@@ -420,6 +438,7 @@ async fn run(mut engine: Engine, saved: Saved, inputs: Inputs) {
             Some(Shutdown(done)) = shutdown.recv() => {
                 engine.save();
                 engine.screen.act(screen::Action::Stop);
+                engine.folders.save_all();
                 for t in &mut engine.transfers {
                     if let Some(task) = t.task.take() {
                         task.abort();
@@ -464,6 +483,7 @@ impl Engine {
         events: mpsc::UnboundedSender<Event>,
         gate: Gate,
         screen: Screen,
+        folders: Folders,
     ) -> Self {
         Engine {
             cfg,
@@ -473,6 +493,7 @@ impl Engine {
             events,
             gate,
             screen,
+            folders,
             reg: None,
             net: None,
             download_dir: saved.download_dir.clone(),
@@ -605,7 +626,19 @@ impl Engine {
         let router = Router::builder(endpoint.clone())
             .accept(ALPN, provider.clone())
             .accept(screen::ALPN, self.screen.clone())
+            .accept(folders::ALPN, self.folders.clone())
             .spawn();
+        let relay_for = relay.clone();
+        self.folders.start(
+            endpoint.clone(),
+            Arc::new(move |peer| {
+                let to = EndpointAddr::new(peer);
+                match &relay_for {
+                    Some(r) => to.with_relay_url(r.clone()),
+                    None => to,
+                }
+            }),
+        );
         self.net = Some(Net {
             coord,
             endpoint,

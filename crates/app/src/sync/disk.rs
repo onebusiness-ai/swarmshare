@@ -264,7 +264,7 @@ pub fn check_parents(root: &Path, path: &str) -> Result<()> {
             Err(_) => return Ok(()), // created when needed
         }
     }
-    if fs::symlink_metadata(&at.join(parts[parts.len() - 1]))
+    if fs::symlink_metadata(at.join(parts[parts.len() - 1]))
         .is_ok_and(|m| m.file_type().is_symlink())
     {
         bail!("{path:?} is a link");

@@ -11,7 +11,7 @@ use iroh::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use swarmshare_proto::Hash;
 use swarmshare_proto::sync::{
-    FileRecord, FolderId, Membership, RecordKind, Relation, Signed, VersionVector, pick, short_id,
+    FileRecord, FolderId, Membership, RecordKind, Relation, Signed, pick, short_id,
 };
 
 /// A record and where it sits in this device's history.
@@ -429,10 +429,6 @@ impl Folder {
             .map(|e| &e.record)
             .filter(|r| !matches!(r.kind, RecordKind::Deleted))
     }
-
-    pub fn version_of(&self, path: &str) -> Option<&VersionVector> {
-        self.records.get(path).map(|e| &e.record.version)
-    }
 }
 
 /// "report.docx" -> "report (conflict 2026-12-14 a1b2c3).docx": the day of the losing
@@ -462,7 +458,7 @@ pub fn conflict_name(path: &str, loser: &FileRecord) -> String {
 
 #[cfg(test)]
 mod tests {
-    use swarmshare_proto::sync::Member;
+    use swarmshare_proto::sync::{Member, VersionVector};
 
     use super::*;
 

@@ -2,6 +2,7 @@
 //!
 //! Styled after the landing page: dark surfaces, cyan/violet accents, rounded cards.
 
+mod folders;
 mod screen;
 
 use std::{
@@ -151,6 +152,7 @@ enum Page {
     Inbox,
     Transfers,
     Contacts,
+    Folders,
     Settings,
 }
 
@@ -182,6 +184,7 @@ struct App {
     /// The update version whose banner was closed.
     update_later: Option<String>,
     screen: screen::ScreenUi,
+    folders: folders::FoldersUi,
 }
 
 impl App {
@@ -203,6 +206,7 @@ impl App {
             restart,
             update_later: None,
             screen: screen::ScreenUi::default(),
+            folders: folders::FoldersUi::default(),
         }
     }
 }
@@ -259,6 +263,7 @@ impl eframe::App for App {
                             Page::Inbox => self.inbox_page(ui, &snap),
                             Page::Transfers => self.transfers_page(ui, &snap),
                             Page::Contacts => self.contacts_page(ui, &snap),
+                            Page::Folders => self.folders_page(ui, &snap),
                             Page::Settings => self.settings_page(ui, &snap),
                         }
                         ui.add_space(24.0);
@@ -310,6 +315,7 @@ fn dev_page() -> Option<Page> {
         "inbox" => Page::Inbox,
         "transfers" => Page::Transfers,
         "contacts" => Page::Contacts,
+        "folders" => Page::Folders,
         "settings" => Page::Settings,
         _ => Page::Send,
     })
@@ -641,6 +647,8 @@ impl App {
         self.nav_item(ui, Page::Inbox, Icon::Inbox, "Inbox", snap.offers.len());
         self.nav_item(ui, Page::Transfers, Icon::Transfers, "Transfers", active);
         self.nav_item(ui, Page::Contacts, Icon::Contacts, "Contacts", incoming);
+        let invites = self.engine.folders.view().1.len();
+        self.nav_item(ui, Page::Folders, Icon::Folder, "Folders", invites);
         self.nav_item(ui, Page::Settings, Icon::Settings, "Settings", 0);
     }
 }
