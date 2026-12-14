@@ -50,6 +50,7 @@ cargo run -p swarmshare -- rename "My laptop"             # optional: change the
 cargo run -p swarmshare -- contacts add <DEVICE-ID>       # both sides must add each other
 cargo run -p swarmshare -- send <file>                    # prints a ticket
 cargo run -p swarmshare -- get <ticket> -o <dir>
+cargo run -p swarmshare -- folders share <dir> --with <ID>   # shared folder; `folders run` keeps it in step
 # Several devices on one machine: SWARMSHARE_DATA_DIR=/tmp/alice ... ; local coordinator:
 # SWARMSHARE_COORDINATOR=http://127.0.0.1:8099 ; skip contacts in dev: --open (hidden flag)
 BIND=127.0.0.1:8080 DOWNLOADS_DIR=deploy/downloads cargo run -p swarmshare-server   # landing page
@@ -94,6 +95,12 @@ Publish packages first and `release.json` last.
   isn't. Control needs the sharer's explicit OK each time, and the on-top bar must stay visible.
   Test with `SWARMSHARE_DEV_TEST_SCREEN=1` (dev-screenshot builds): a test picture, and input is
   printed instead of performed. Never let a test click or type on a real desktop.
+- Shared folders (`crates/app/src/sync/`, wire types in `crates/proto/src/sync.rs`): no server ever
+  holds folder data or member lists; invitations travel between devices. The owner signs the member
+  list, the author signs every change, and receivers check both (`open_membership`, `open_record`)
+  before using anything. Never write outside the folder or through a link (`disk::check_parents`),
+  never overwrite or delete without moving the old file to `.swarmshare-versions`, and only pass on
+  changes whose data this device has written. Receive-only members' changes are never sent.
 - Bump the ALPN suffix (`swarmshare/transfer/N`) and `Manifest::VERSION` on breaking wire changes.
 - Must build and behave identically on Windows, macOS and Linux: no Unix-only APIs without a
   `cfg(windows)` counterpart.

@@ -9,10 +9,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use iroh::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
-use swarmshare_proto::Hash;
 use swarmshare_proto::sync::{
     FileRecord, FolderId, Membership, RecordKind, Relation, Signed, pick, short_id,
 };
+use swarmshare_proto::{Hash, folder::MAX_ENTRIES};
 
 /// A record and where it sits in this device's history.
 #[derive(Debug, Clone)]
@@ -309,6 +309,12 @@ impl Folder {
     ) -> Result<Outcome> {
         let remote = signed.open_record(&self.membership)?;
         let path = remote.path.clone();
+        ensure!(
+            self.records.contains_key(&path)
+                || self.needed.contains_key(&path)
+                || self.records.len() + self.needed.len() < MAX_ENTRIES,
+            "the folder has too many files"
+        );
         let Some((local, local_signed)) = self.latest(&path) else {
             return Ok(self.need(signed, remote, from, None));
         };

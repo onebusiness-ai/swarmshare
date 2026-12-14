@@ -100,6 +100,12 @@ enum Command {
         #[command(subcommand)]
         action: Option<GroupsCmd>,
     },
+    /// Folders kept the same on several devices: list, share, join, leave, and `run` to
+    /// keep them in step (the desktop app does that while it's open).
+    Folders {
+        #[command(subcommand)]
+        action: Option<FoldersCmd>,
+    },
     /// Update SwarmShare to the newest version.
     Update {
         /// Only download it; it installs the next time the app opens.
@@ -147,6 +153,31 @@ enum ContactsCmd {
     },
     /// Remove a contact, or decline an incoming request.
     Remove { device_id: String },
+}
+
+#[derive(Subcommand, Clone)]
+enum FoldersCmd {
+    /// Show shared folders and invitations.
+    List,
+    /// Share a folder with contacts. Whatever anyone adds, changes or deletes in it reaches
+    /// everyone.
+    Share {
+        dir: PathBuf,
+        /// A contact who may change the folder (repeat for several).
+        #[arg(long = "with", value_name = "DEVICE-ID")]
+        with: Vec<String>,
+        /// A contact who only receives: their changes aren't passed on.
+        #[arg(long = "receive-only", value_name = "DEVICE-ID")]
+        receive_only: Vec<String>,
+    },
+    /// Join a folder you were invited to, keeping it in DIR.
+    Accept { folder: String, dir: PathBuf },
+    /// Turn down an invitation.
+    Decline { folder: String },
+    /// Stop keeping a folder in step (the owner stops sharing it). Its files stay.
+    Leave { folder: String },
+    /// Keep the shared folders in step with the other members until Ctrl-C.
+    Run,
 }
 
 #[derive(Subcommand, Clone)]
@@ -406,6 +437,15 @@ async fn run_cli(cli: Cli) -> Result<()> {
                 &contacts,
             )?;
         }
+        Some(Command::Folders { ref action }) => {
+            folders_cmd(
+                &cli,
+                action.clone().unwrap_or(FoldersCmd::List),
+                &data_dir,
+                key,
+            )
+            .await?;
+        }
         Some(Command::Send {
             ref path,
             ref to,
@@ -569,6 +609,162 @@ async fn transfer_setup(
             .transpose()?,
     };
     Ok((gate, Some(coord), relay))
+}
+
+use std::sync::Arc;
+
+fn open_folders(data_dir: &Path, key: &SecretKey, gate: Gate) -> sync::Folders {
+    sync::Folders::new(
+        key.clone(),
+        data_dir.to_owned(),
+        gate,
+        Arc::new(|| {}),
+        |text, _| eprintln!("{text}"),
+    )
+}
+
+async fn folders_cmd(cli: &Cli, action: FoldersCmd, data_dir: &Path, key: SecretKey) -> Result<()> {
+    // Changing folders while the app (or `folders run`) is keeping them in step would race it.
+    let lock = std::fs::File::create(data_dir.join("app.lock"))?;
+    let locked = lock.try_lock().is_ok();
+    if !locked && !matches!(action, FoldersCmd::List) {
+        bail!("SwarmShare is open on this device: use its Folders page, or close it first");
+    }
+    match action {
+        FoldersCmd::List => {
+            let folders = open_folders(data_dir, &key, Gate::contacts([]));
+            let (list, invites) = folders.view();
+            if list.is_empty() && invites.is_empty() {
+                println!(
+                    "No shared folders. Share one with: swarmshare folders share <DIR> --with <DEVICE-ID>"
+                );
+            }
+            for f in list {
+                let id = f.id.to_string();
+                let state = if f.removed {
+                    "removed from it".to_owned()
+                } else if let Some(e) = f.error {
+                    e
+                } else if f.waiting > 0 {
+                    format!("{} waiting", get::files(f.waiting as u32))
+                } else {
+                    format!(
+                        "{}, {}",
+                        get::files(f.files as u32),
+                        get::human(f.bytes as f64)
+                    )
+                };
+                let role = if f.mine {
+                    "owner"
+                } else if f.can_edit {
+                    "can edit"
+                } else {
+                    "receives only"
+                };
+                println!(
+                    "{}  {}  ({role}, {} members)  {}",
+                    &id[..8],
+                    f.name,
+                    f.members.len(),
+                    f.root.display()
+                );
+                println!("          {state}");
+            }
+            for i in invites {
+                let id = i.folder.to_string();
+                println!(
+                    "{}  {}  invitation ({})\n          accept: swarmshare folders accept {} <DIR>",
+                    &id[..8],
+                    i.name,
+                    if i.can_edit {
+                        "can edit"
+                    } else {
+                        "receives only"
+                    },
+                    &id[..8]
+                );
+            }
+        }
+        FoldersCmd::Share {
+            dir,
+            with,
+            receive_only,
+        } => {
+            if with.is_empty() && receive_only.is_empty() {
+                bail!("say who to share it with: --with <DEVICE-ID> or --receive-only <DEVICE-ID>");
+            }
+            let (coord, _) = registered_client(cli, data_dir, &key).await?;
+            let contacts = coordinator::fetch_contacts(&coord, data_dir)
+                .await?
+                .contacts;
+            let mut members = Vec::new();
+            for (ids, can_edit) in [(&with, true), (&receive_only, false)] {
+                for input in ids {
+                    let id = known_contact(&contacts, input)?;
+                    let endpoint = contacts
+                        .iter()
+                        .find(|c| c.device_id == id && c.state == ContactState::Mutual)
+                        .and_then(|c| c.endpoint_id)
+                        .with_context(|| format!("{id} hasn't added you back yet"))?;
+                    members.push((endpoint, can_edit));
+                }
+            }
+            let folders = open_folders(data_dir, &key, Gate::contacts([]));
+            let id = folders.create(dir.clone(), members)?;
+            println!(
+                "Sharing {} (folder {}). It is kept in step while SwarmShare is open, or run:\n\n    swarmshare folders run",
+                dir.display(),
+                &id.to_string()[..8]
+            );
+        }
+        FoldersCmd::Accept { folder, dir } => {
+            let folders = open_folders(data_dir, &key, Gate::contacts([]));
+            let id = folders.find(&folder)?;
+            folders.accept(id, dir.clone())?;
+            println!(
+                "Joined. Files arrive in {} while SwarmShare is open, or with `swarmshare folders run`.",
+                dir.display()
+            );
+        }
+        FoldersCmd::Decline { folder } => {
+            let folders = open_folders(data_dir, &key, Gate::contacts([]));
+            folders.decline(folders.find(&folder)?);
+        }
+        FoldersCmd::Leave { folder } => {
+            let folders = open_folders(data_dir, &key, Gate::contacts([]));
+            folders.leave(folders.find(&folder)?)?;
+            println!("Left. The files stay where they are.");
+        }
+        FoldersCmd::Run => {
+            let (gate, coord, relay) = transfer_setup(cli, data_dir, &key).await?;
+            let folders = open_folders(data_dir, &key, gate.clone());
+            let endpoint = net::bind(key, relay.clone()).await?;
+            let router = Router::builder(endpoint.clone())
+                .accept(sync::ALPN, folders.clone())
+                .spawn();
+            folders.start(
+                endpoint,
+                Arc::new(move |peer| {
+                    let to = iroh::EndpointAddr::new(peer);
+                    match &relay {
+                        Some(r) => to.with_relay_url(r.clone()),
+                        None => to,
+                    }
+                }),
+            );
+            let refresh =
+                coord.map(|c| gate.spawn_refresh(c, data_dir.to_owned(), CONTACT_REFRESH));
+            eprintln!("keeping shared folders in step; press Ctrl-C to stop");
+            tokio::signal::ctrl_c().await?;
+            if let Some(r) = refresh {
+                r.abort();
+            }
+            folders.save_all();
+            router.shutdown().await.context("shutting down")?;
+        }
+    }
+    drop(lock);
+    Ok(())
 }
 
 /// The canonical Device ID of someone in the contact list.

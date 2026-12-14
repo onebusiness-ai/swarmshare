@@ -178,13 +178,19 @@ impl App {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 icon(ui, Icon::Folder, 30.0, CYAN);
+                let buttons = if f.mine { 380.0 } else { 260.0 };
                 ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - buttons).max(120.0));
                     ui.label(RichText::new(&f.name).strong());
-                    ui.label(
-                        RichText::new(f.root.display().to_string())
-                            .small()
-                            .color(FAINT),
-                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(f.root.display().to_string())
+                                .small()
+                                .color(FAINT),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(f.root.display().to_string());
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.folders.confirm_leave == Some(f.id) {
@@ -255,7 +261,8 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 for m in &f.members {
                     let dot = if m.connected { OK } else { FAINT };
-                    ui.label(RichText::new("●").small().color(dot));
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.5, dot);
                     let mut name = who(snap, &me, &m.device);
                     if m.owner {
                         name.push_str(" (owner)");

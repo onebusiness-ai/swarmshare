@@ -56,6 +56,7 @@ const PARALLEL_BLOCKS: usize = 8;
 const RECORDS_BYTES: usize = 4 * 1024 * 1024;
 const CLOSE_DUPLICATE: u32 = 3;
 const DECLINED_FILE: &str = "declined";
+const INVITES_FILE: &str = "invites";
 
 /// Folders this device keeps in step with other members.
 #[derive(Clone)]
@@ -191,6 +192,21 @@ impl Folders {
                         }
                         Err(e) => warn!("{e:#}"),
                     }
+                }
+            }
+        }
+        if let Ok(b) = std::fs::read(dir.join(INVITES_FILE)) {
+            let saved: Vec<(Signed<Membership>, PublicKey)> =
+                postcard::from_bytes(&b).unwrap_or_default();
+            for (signed, from) in saved {
+                if let Ok(membership) = signed.open_membership()
+                    && !state.folders.contains_key(&membership.folder)
+                {
+                    state.invites.push(Invite {
+                        signed,
+                        membership,
+                        from,
+                    });
                 }
             }
         }
@@ -420,10 +436,12 @@ impl Folders {
             .iter()
             .position(|i| i.membership.folder == folder)
             .context("the invitation is gone")?;
-        let invite = st.invites.remove(i);
+        let invite = st.invites[i].clone();
         let f = Folder::new(root, invite.signed)?;
         f.save(&self.0.data_dir)?;
+        st.invites.remove(i);
         st.folders.insert(folder, Slot::new(f));
+        self.save_lists(&st);
         self.hello_all(&mut st);
         drop(st);
         self.spawn_worker(folder);
@@ -436,7 +454,7 @@ impl Folders {
         let mut st = self.lock();
         st.invites.retain(|i| i.membership.folder != folder);
         st.declined.insert(folder);
-        self.save_declined(&st);
+        self.save_lists(&st);
         for p in st.peers.values() {
             let _ = p.out.send(Message::Leave { folder });
         }
@@ -456,7 +474,7 @@ impl Folders {
         let slot = st.folders.remove(&folder).context("no such folder")?;
         slot.wake.notify_one();
         st.declined.insert(folder);
-        self.save_declined(&st);
+        self.save_lists(&st);
         for p in st.peers.values() {
             let _ = p.out.send(Message::Leave { folder });
         }
@@ -500,6 +518,30 @@ impl Folders {
         Ok(())
     }
 
+    /// Finds a folder or invitation by the start of its id, or by its name.
+    pub fn find(&self, query: &str) -> Result<FolderId> {
+        let st = self.lock();
+        let all = st
+            .folders
+            .values()
+            .map(|s| (s.folder.id, s.folder.membership.name.clone()))
+            .chain(
+                st.invites
+                    .iter()
+                    .map(|i| (i.membership.folder, i.membership.name.clone())),
+            );
+        let q = query.to_lowercase();
+        let found: Vec<FolderId> = all
+            .filter(|(id, name)| id.to_string().starts_with(&q) || name.to_lowercase() == q)
+            .map(|(id, _)| id)
+            .collect();
+        match found.as_slice() {
+            [one] => Ok(*one),
+            [] => bail!("no shared folder or invitation {query:?}"),
+            _ => bail!("{query:?} matches several folders; use more of the id"),
+        }
+    }
+
     /// Checks for changes now rather than at the next scan.
     pub fn rescan(&self, folder: FolderId) {
         if let Some(s) = self.lock().folders.get(&folder) {
@@ -507,14 +549,26 @@ impl Folders {
         }
     }
 
-    fn save_declined(&self, st: &State) {
-        let list: Vec<FolderId> = st.declined.iter().copied().collect();
-        let path = self.0.data_dir.join("sync").join(DECLINED_FILE);
-        let r = std::fs::create_dir_all(path.parent().expect("has parent"))
-            .map_err(Into::into)
-            .and_then(|()| crate::coordinator::write_atomic(&path, &postcard::to_stdvec(&list)?));
+    /// Saves the invitations and the folders not to be invited to again.
+    fn save_lists(&self, st: &State) {
+        let declined: Vec<FolderId> = st.declined.iter().copied().collect();
+        let invites: Vec<(&Signed<Membership>, PublicKey)> =
+            st.invites.iter().map(|i| (&i.signed, i.from)).collect();
+        let dir = self.0.data_dir.join("sync");
+        let r = std::fs::create_dir_all(&dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                crate::coordinator::write_atomic(
+                    &dir.join(DECLINED_FILE),
+                    &postcard::to_stdvec(&declined)?,
+                )?;
+                crate::coordinator::write_atomic(
+                    &dir.join(INVITES_FILE),
+                    &postcard::to_stdvec(&invites)?,
+                )
+            });
         if let Err(e) = r {
-            warn!("saving declined folders: {e:#}");
+            warn!("saving invitations: {e:#}");
         }
     }
 
@@ -837,7 +891,8 @@ impl Folders {
                                 signed,
                                 membership: m,
                                 from: peer,
-                            }
+                            };
+                            self.save_lists(st);
                         }
                         None => {
                             self.notice(
@@ -852,6 +907,7 @@ impl Folders {
                                 membership: m,
                                 from: peer,
                             });
+                            self.save_lists(st);
                         }
                     }
                 }
