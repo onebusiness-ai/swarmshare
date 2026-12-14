@@ -35,17 +35,24 @@ openh264 = { version = "0.9.10", optional = true }
 [dev-dependencies]
 tempfile = "3"
 
-# Recording and controlling the screen; Linux can only watch for now.
+# Recording and controlling the screen (Linux can only watch for now), and the tray icon.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 xcap = { version = "0.10.0", optional = true }
 enigo = { version = "0.6.1", optional = true }
+# The menu-bar / tray icon for running in the background. Linux (below) uses D-Bus
+# (StatusNotifierItem), not GTK, so the Linux build keeps running on older and minimal desktops.
+tray-icon = { version = "0.28.0", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101.0", features = ["Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
-# Opting out of App Nap (src/awake.rs).
+# Opting out of App Nap (src/awake.rs), and no Dock icon while the window is closed.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSProcessInfo", "NSString"] }
 
 [features]

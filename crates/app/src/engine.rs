@@ -28,6 +28,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
+    background,
     book::Book,
     coordinator::{self, Coordinator, Gate, Registration},
     get, net,
@@ -68,6 +69,10 @@ pub struct Snapshot {
     pub update: UpdateView,
     /// Offer received files to contacts who download them too.
     pub help_others: bool,
+    /// Keep running (menu-bar / tray icon) when the window is closed.
+    pub background: bool,
+    /// Start in the background when the user logs in.
+    pub start_at_login: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -191,6 +196,8 @@ pub enum Command {
     SetAutoUpdate(bool),
     /// Offer received files to contacts who download them too.
     SetHelpOthers(bool),
+    SetBackground(bool),
+    SetStartAtLogin(bool),
     CheckForUpdate,
     /// Invite a contact (Device ID) to watch this screen.
     ShareScreen(String),
@@ -276,6 +283,11 @@ pub fn start(
     let engine = Engine::new(
         cfg, key, &saved, snapshot, repaint, events, gate, screen, folders,
     );
+    // Installed builds keep the login item pointing at this app (and add it on the first
+    // run). Development builds leave it alone unless it's switched in Settings.
+    if update::supported() && engine.start_at_login {
+        rt.spawn_blocking(|| background::set_start_at_login(true));
+    }
     rt.spawn(async move {
         run(engine, saved, inputs).await;
     });
@@ -295,6 +307,13 @@ struct Saved {
     transfers: Vec<SavedTransfer>,
     #[serde(default = "yes")]
     help_others: bool,
+    #[serde(default = "yes")]
+    background: bool,
+    /// `None` until chosen: on for installed (self-updating) builds, so a device stays
+    /// reachable after a restart; off for development builds, which must not register
+    /// themselves.
+    #[serde(default)]
+    start_at_login: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +355,8 @@ impl Saved {
                 shares: Vec::new(),
                 transfers: Vec::new(),
                 help_others: true,
+                background: true,
+                start_at_login: None,
             })
     }
 }
@@ -412,6 +433,8 @@ struct Engine {
     polling: bool,
     update: UpdateView,
     help_others: bool,
+    background: bool,
+    start_at_login: bool,
 }
 
 struct Inputs {
@@ -522,6 +545,8 @@ impl Engine {
                 ..UpdateView::default()
             },
             help_others: saved.help_others,
+            background: saved.background,
+            start_at_login: saved.start_at_login.unwrap_or_else(update::supported),
         }
     }
 
@@ -585,6 +610,8 @@ impl Engine {
                 .collect(),
             transfers: self.transfers.iter().map(|t| t.saved.clone()).collect(),
             help_others: self.help_others,
+            background: self.background,
+            start_at_login: Some(self.start_at_login),
         };
         let result = serde_json::to_vec_pretty(&saved)
             .map_err(anyhow::Error::from)
@@ -703,6 +730,8 @@ impl Engine {
             Command::SetDownloadDir(_)
                 | Command::SetAutoUpdate(_)
                 | Command::SetHelpOthers(_)
+                | Command::SetBackground(_)
+                | Command::SetStartAtLogin(_)
                 | Command::CheckForUpdate
                 | Command::Pause(_)
                 | Command::Remove(_)
@@ -863,6 +892,19 @@ impl Engine {
             }
             Command::SetDownloadDir(dir) => {
                 self.download_dir = dir;
+                self.save();
+            }
+            Command::SetBackground(on) => {
+                self.background = on;
+                self.save();
+            }
+            Command::SetStartAtLogin(on) => {
+                match background::set_start_at_login(on) {
+                    Ok(()) => self.start_at_login = on,
+                    Err(e) => {
+                        self.notice(format!("Couldn't change starting at login: {e:#}"), true)
+                    }
+                }
                 self.save();
             }
             Command::SetHelpOthers(on) => {
@@ -1365,6 +1407,8 @@ impl Engine {
             snap.notices = self.notices.clone();
             snap.update = self.update.clone();
             snap.help_others = self.help_others;
+            snap.background = self.background;
+            snap.start_at_login = self.start_at_login;
         }
         (self.repaint)();
     }
