@@ -25,6 +25,9 @@ connection drops, it picks up exactly where it left off.
   who may change it and who only receives. When two people change a file at once, both versions
   are kept, and replaced or deleted files stay in `.swarmshare-versions` for 30 days.
   `swarmshare folders --help` for the command line.
+- **Always reachable.** Closing the window keeps SwarmShare running behind its icon in the menu
+  bar (macOS), notification area (Windows) or panel (Linux), and it starts at login, so contacts
+  can send to you and shared folders stay in step. Both can be switched off in Settings.
 - **One program.** `swarmshare` opens the desktop app; `swarmshare <command>` is the CLI.
 
 ## Install

@@ -4,6 +4,7 @@
 
 mod folders;
 mod screen;
+mod tray;
 
 use std::{
     collections::BTreeSet,
@@ -23,6 +24,7 @@ use eframe::egui::{
 use iroh::SecretKey;
 use swarmshare_proto::api::{Contact, ContactState, MAX_DEVICE_NAME};
 
+use self::tray::Wake;
 use crate::{
     book,
     engine::{self, Command, Handle, Snapshot, Status, TransferState},
@@ -60,13 +62,26 @@ pub fn available() -> bool {
 
 /// Opens the window and runs until it is closed.
 /// Shows the window until it is closed. Returns whether to restart into an update.
-pub fn run(rt: tokio::runtime::Handle, cfg: engine::Config, key: SecretKey) -> Result<bool> {
+/// Opens the window, or with `start_hidden` (at login) only the menu-bar / tray icon.
+///
+/// Returns whether to restart into an update: `Some(hidden)`, to come back as it was.
+pub fn run(
+    rt: tokio::runtime::Handle,
+    cfg: engine::Config,
+    key: SecretKey,
+    start_hidden: bool,
+) -> Result<Option<bool>> {
+    // Contacts would see this device drop out while the window is in the background.
+    let _awake = crate::awake::keep_awake();
     let restart = Arc::new(AtomicBool::new(false));
     let restart_flag = restart.clone();
+    let restart_hidden = Arc::new(AtomicBool::new(false));
+    let hidden_flag = restart_hidden.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SwarmShare")
             .with_app_id("swarmshare")
+            .with_visible(!start_hidden)
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([780.0, 540.0])
             .with_icon(egui::IconData {
@@ -87,13 +102,94 @@ pub fn run(rt: tokio::runtime::Handle, cfg: engine::Config, key: SecretKey) -> R
         options,
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx);
+            let data_dir = cfg.data_dir.clone();
             let ctx = cc.egui_ctx.clone();
             let engine = engine::start(&rt, cfg, key, Arc::new(move || ctx.request_repaint()));
-            Ok(Box::new(App::new(engine, restart_flag)))
+
+            // The icon, and other launches of the app, ask the window to show or quit.
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            let tray = tray::Tray::new(wake_tx.clone(), move || ctx.request_repaint());
+            let ctx = cc.egui_ctx.clone();
+            if let Err(e) = crate::background::listen(&data_dir, move || {
+                let _ = wake_tx.send(Wake::Show);
+                ctx.request_repaint();
+            }) {
+                tracing::warn!("other launches can't reach this one: {e:#}");
+            }
+            // Without an icon there would be no way back to a hidden window.
+            let hidden = start_hidden && tray.is_some();
+            if start_hidden && !hidden {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+            if hidden {
+                hide_window(&cc.egui_ctx);
+            }
+            let mut app = App::new(engine, restart_flag, tray, wake_rx, hidden);
+            app.restart_hidden = hidden_flag;
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("could not open the SwarmShare window: {e}"))?;
-    Ok(restart.load(Ordering::SeqCst))
+    Ok(restart
+        .load(Ordering::SeqCst)
+        .then(|| restart_hidden.load(Ordering::SeqCst)))
+}
+
+/// Puts the window away; the app keeps running behind the menu-bar / tray icon.
+fn hide_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    // Wayland can't hide a window: it goes to the dock / task list instead.
+    #[cfg(target_os = "linux")]
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    dock_icon(false);
+}
+
+fn show_window(ctx: &egui::Context) {
+    dock_icon(true);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
+/// macOS: a Dock icon only while the window is open, like other menu-bar apps.
+fn dock_icon(show: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(if show {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        });
+        if show {
+            #[allow(deprecated)] // `activate` needs macOS 14
+            app.activateIgnoringOtherApps(true);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = show;
+}
+
+/// The menu-bar / tray menu's first line.
+fn tray_status(snap: &Snapshot) -> String {
+    let status = match &snap.status {
+        Status::Online => "SwarmShare is online",
+        Status::Starting => "SwarmShare is connecting…",
+        Status::Offline(_) => "SwarmShare is offline, retrying",
+    };
+    match snap.offers.len() {
+        0 => status.to_owned(),
+        1 => format!("{status} · 1 file in your Inbox"),
+        n => format!("{status} · {n} files in your Inbox"),
+    }
 }
 
 fn apply_theme(ctx: &egui::Context) {
@@ -185,10 +281,26 @@ struct App {
     update_later: Option<String>,
     screen: screen::ScreenUi,
     folders: folders::FoldersUi,
+    /// The menu-bar / tray icon; `None` where the system has no place for one.
+    tray: Option<tray::Tray>,
+    /// Asks from the icon and from other launches.
+    wake: std::sync::mpsc::Receiver<Wake>,
+    /// The window is put away and the app runs in the background.
+    hidden: bool,
+    /// Quit was chosen: closing really closes.
+    quitting: bool,
+    /// Set when restarting while in the background, to come back the same way.
+    restart_hidden: Arc<AtomicBool>,
 }
 
 impl App {
-    fn new(engine: Handle, restart: Arc<AtomicBool>) -> Self {
+    fn new(
+        engine: Handle,
+        restart: Arc<AtomicBool>,
+        tray: Option<tray::Tray>,
+        wake: std::sync::mpsc::Receiver<Wake>,
+        hidden: bool,
+    ) -> Self {
         Self {
             #[cfg(feature = "dev-screenshot")]
             shot: dev::Shot::from_env(),
@@ -207,7 +319,53 @@ impl App {
             update_later: None,
             screen: screen::ScreenUi::default(),
             folders: folders::FoldersUi::default(),
+            tray,
+            wake,
+            hidden,
+            quitting: false,
+            restart_hidden: Arc::default(),
         }
+    }
+
+    /// Shows or quits as asked, and puts the window away instead of closing it while the
+    /// app should keep running. True while there's no window to draw.
+    fn background(&mut self, ctx: &egui::Context, snap: &Snapshot) -> bool {
+        while let Ok(w) = self.wake.try_recv() {
+            match w {
+                Wake::Show => {
+                    self.hidden = false;
+                    show_window(ctx);
+                }
+                Wake::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        let keep_running = snap.background
+            && self.tray.is_some()
+            && !self.quitting
+            && !self.restart.load(Ordering::SeqCst)
+            && !cfg!(feature = "dev-screenshot");
+        if keep_running && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hidden = true;
+            hide_window(ctx);
+        }
+        if let Some(t) = &mut self.tray {
+            t.set_status(&tray_status(snap));
+        }
+        // Nobody is looking and nothing would be cut short: install a downloaded update now
+        // rather than at a next start that may be weeks away.
+        let idle = !snap
+            .transfers
+            .iter()
+            .any(|t| t.state == TransferState::Running)
+            && matches!(self.engine.screen.view(), crate::screen::View::Idle);
+        if self.hidden && snap.update.ready.is_some() && idle && !self.quitting {
+            self.restart_into_update(ctx);
+        }
+        self.hidden
     }
 }
 
@@ -218,6 +376,9 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let snap = self.engine.snapshot();
+        if self.background(&ui.ctx().clone(), &snap) {
+            return;
+        }
 
         // Files dropped anywhere go to the Send page.
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
@@ -1485,6 +1646,7 @@ impl App {
     }
 
     fn restart_into_update(&mut self, ctx: &egui::Context) {
+        self.restart_hidden.store(self.hidden, Ordering::SeqCst);
         self.restart.store(true, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -1632,10 +1794,51 @@ impl App {
             }
             ui.label(
                 RichText::new(
-                    "Contacts who download the same file can get parts of it from you too, while SwarmShare is open. Only your mutual contacts can ask, and only for files they were sent themselves.",
+                    "Contacts who download the same file can get parts of it from you too, while SwarmShare is running. Only your mutual contacts can ask, and only for files they were sent themselves.",
                 )
                 .small()
                 .color(MUTED),
+            );
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Running in the background").strong());
+            let place = if cfg!(target_os = "macos") {
+                "menu bar"
+            } else if cfg!(windows) {
+                "notification area, next to the clock"
+            } else {
+                "panel"
+            };
+            let mut background = snap.background;
+            if ui
+                .checkbox(&mut background, "Keep running when the window is closed")
+                .changed()
+            {
+                self.engine.send(Command::SetBackground(background));
+            }
+            let text = if self.tray.is_some() {
+                format!(
+                    "Contacts can still send to you and shared folders stay in step. SwarmShare's icon in the {place} opens the window again, or quits."
+                )
+            } else {
+                format!(
+                    "This desktop has no {place} icons, so closing the window quits SwarmShare."
+                )
+            };
+            ui.label(RichText::new(text).small().color(MUTED));
+            ui.add_space(6.0);
+            let mut login = snap.start_at_login;
+            if ui
+                .checkbox(&mut login, "Start SwarmShare when you log in")
+                .changed()
+            {
+                self.engine.send(Command::SetStartAtLogin(login));
+            }
+            ui.label(
+                RichText::new("It starts in the background, without opening the window.")
+                    .small()
+                    .color(MUTED),
             );
         });
 

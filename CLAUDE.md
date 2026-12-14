@@ -91,6 +91,10 @@ Publish packages first and `release.json` last.
   contacts only, checked again with the `Gate`). Downloaders serve verified chunks while running
   (`send::Have`, `Request::GetHave`) and the whole file afterwards (`seeds.rs`), unless "help
   contacts" is off in Settings. Older providers drop `GetHave`: treat them as complete.
+- Background mode (`background.rs`, `gui/tray.rs`, `awake.rs`): closing the window hides it behind the
+  tray icon; `--background` (the login item) starts hidden; a second launch asks the running app
+  (`app.port`, localhost) to show its window. Only installed (self-updating) builds add or refresh
+  the login item by themselves; dev builds never register. Linux tray uses D-Bus (`ksni`), never GTK.
 - Folders (`crates/proto/src/folder.rs`) are one chunked stream plus a file list sent as an extra chunk
   (`Manifest::FOLDER_VERSION`). Single files keep `Manifest::VERSION`, which 0.2+ apps can receive.
   Never follow links when sending, and never open a path from a list before `FileList::validate`.

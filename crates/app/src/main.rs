@@ -6,6 +6,8 @@
 // menu. Command-line use re-attaches to the calling terminal (see `attach_console`).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod awake;
+mod background;
 mod book;
 mod coordinator;
 mod engine;
@@ -76,6 +78,10 @@ struct Cli {
     /// Development only: skip the coordinator and accept/connect to any device.
     #[arg(long, global = true, hide = true)]
     open: bool,
+
+    /// Start the desktop app without its window (used when starting at login).
+    #[arg(long, hide = true)]
+    background: bool,
 
     /// With no command, shows this device's Device ID.
     #[command(subcommand)]
@@ -211,7 +217,9 @@ enum GroupsCmd {
 
 fn main() -> Result<()> {
     update::init();
-    let wants_gui = std::env::args_os().len() == 1 && gui::available();
+    // No arguments, or only the one the login item adds.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let wants_gui = (args.is_empty() || args == [background::BACKGROUND_ARG]) && gui::available();
     if !wants_gui {
         attach_console();
     }
@@ -232,7 +240,10 @@ fn main() -> Result<()> {
         // One window per device: two would share the same identity and state.
         let lock = std::fs::File::create(data_dir.join("app.lock"))?;
         if lock.try_lock().is_err() {
-            show_error("SwarmShare is already open.");
+            // Opened again (perhaps while in the background): bring up the window that's there.
+            if !background::show_running(&data_dir) && !cli.background {
+                show_error("SwarmShare is already open.");
+            }
             return Ok(());
         }
         update::cleanup();
@@ -241,7 +252,7 @@ fn main() -> Result<()> {
             match update::apply(&data_dir) {
                 Ok(_) => {
                     drop(lock); // the new one needs it
-                    return update::relaunch();
+                    return update::relaunch(cli.background);
                 }
                 // The app shows this in Settings; meanwhile the current version runs.
                 Err(e) => warn!("{e:#}"),
@@ -256,15 +267,15 @@ fn main() -> Result<()> {
         };
         // The window must own the main thread (macOS requires it); the engine runs on
         // the runtime's worker threads.
-        match gui::run(rt.handle().clone(), cfg, key) {
-            Ok(false) => return Ok(()),
-            Ok(true) => {
+        match gui::run(rt.handle().clone(), cfg, key, cli.background) {
+            Ok(None) => return Ok(()),
+            Ok(Some(hidden)) => {
                 if let Err(e) = update::apply(&data_dir) {
                     show_error(&format!("{e:#}"));
                 }
                 // Even if that failed: they asked for a restart, so come back.
                 drop(lock);
-                return update::relaunch();
+                return update::relaunch(hidden);
             }
             Err(e) => {
                 attach_console();

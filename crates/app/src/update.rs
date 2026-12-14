@@ -429,8 +429,10 @@ fn register_version(exe: &Path, version: &str) {
 fn register_version(_exe: &Path, _version: &str) {}
 
 /// Starts the (updated) app. The caller exits right after.
-pub fn relaunch() -> Result<()> {
+/// Starts the (updated) app again; `background`: without its window, as it was.
+pub fn relaunch(background: bool) -> Result<()> {
     Command::new(exe()?)
+        .args(background.then_some(crate::background::BACKGROUND_ARG))
         .stdin(Stdio::null())
         .spawn()
         .context("restarting SwarmShare")?;
