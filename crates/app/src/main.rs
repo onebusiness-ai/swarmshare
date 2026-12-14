@@ -15,6 +15,7 @@ mod gui;
 mod net;
 mod screen;
 mod send;
+mod sync;
 mod update;
 
 use std::{

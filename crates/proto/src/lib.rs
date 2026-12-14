@@ -10,6 +10,7 @@ pub mod api;
 pub mod folder;
 pub mod release;
 pub mod screen;
+pub mod sync;
 
 use std::{fmt, str::FromStr};
 
