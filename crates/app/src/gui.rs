@@ -3,11 +3,12 @@
 //! Styled after the landing page: dark surfaces, cyan/violet accents, rounded cards.
 
 mod folders;
+mod notify;
 mod screen;
 mod tray;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -22,7 +23,7 @@ use eframe::egui::{
     Stroke, TextStyle, Ui, vec2,
 };
 use iroh::SecretKey;
-use swarmshare_proto::api::{Contact, ContactState, MAX_DEVICE_NAME};
+use swarmshare_proto::api::{Contact, ContactState, MAX_DEVICE_NAME, Offer};
 
 use self::tray::Wake;
 use crate::{
@@ -111,6 +112,9 @@ pub fn run(
             let ctx = cc.egui_ctx.clone();
             let tray = tray::Tray::new(wake_tx.clone(), move || ctx.request_repaint());
             let ctx = cc.egui_ctx.clone();
+            let notifier =
+                notify::Notifier::new(&data_dir, wake_tx.clone(), move || ctx.request_repaint());
+            let ctx = cc.egui_ctx.clone();
             if let Err(e) = crate::background::listen(&data_dir, move || {
                 let _ = wake_tx.send(Wake::Show);
                 ctx.request_repaint();
@@ -128,6 +132,9 @@ pub fn run(
             }
             let mut app = App::new(engine, restart_flag, tray, wake_rx, hidden);
             app.restart_hidden = hidden_flag;
+            app.notifier = Some(notifier);
+            app.known_offers = notify::load_announced(&data_dir);
+            app.data_dir = Some(data_dir.clone());
             Ok(Box::new(app))
         }),
     )
@@ -176,6 +183,38 @@ fn dock_icon(show: bool) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = show;
+}
+
+/// What a notification about new Inbox files says.
+fn offers_notification(snap: &Snapshot, new: &[&Offer]) -> (String, String) {
+    if let [o] = new {
+        let what = if o.files.is_some() { "folder" } else { "file" };
+        let size = match o.files {
+            Some(n) => format!("{}, {}", get::files(n), human(o.size)),
+            None => human(o.size),
+        };
+        return (
+            format!("New {what} from {}", snap.offer_sender(o)),
+            format!("{} · {size}. Click to open your Inbox.", o.name),
+        );
+    }
+    let mut from: Vec<String> = Vec::new();
+    for o in new {
+        let s = snap.offer_sender(o);
+        if !from.contains(&s) {
+            from.push(s);
+        }
+    }
+    let from = match from.as_slice() {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+        [] => String::new(),
+    };
+    (
+        format!("{} new files in your Inbox", new.len()),
+        format!("From {from}. Click to open your Inbox."),
+    )
 }
 
 /// The menu-bar / tray menu's first line.
@@ -291,6 +330,11 @@ struct App {
     quitting: bool,
     /// Set when restarting while in the background, to come back the same way.
     restart_hidden: Arc<AtomicBool>,
+    notifier: Option<notify::Notifier>,
+    /// Where announced offers are remembered (None in tests).
+    data_dir: Option<PathBuf>,
+    /// Inbox offers already shown or notified, so each is announced once.
+    known_offers: HashSet<String>,
 }
 
 impl App {
@@ -324,6 +368,9 @@ impl App {
             hidden,
             quitting: false,
             restart_hidden: Arc::default(),
+            notifier: None,
+            data_dir: None,
+            known_offers: HashSet::new(),
         }
     }
 
@@ -334,6 +381,11 @@ impl App {
             match w {
                 Wake::Show => {
                     self.hidden = false;
+                    show_window(ctx);
+                }
+                Wake::Inbox => {
+                    self.hidden = false;
+                    self.page = Page::Inbox;
                     show_window(ctx);
                 }
                 Wake::Quit => {
@@ -355,6 +407,7 @@ impl App {
         if let Some(t) = &mut self.tray {
             t.set_status(&tray_status(snap));
         }
+        self.notify_new_offers(ctx, snap);
         // Nobody is looking and nothing would be cut short: install a downloaded update now
         // rather than at a next start that may be weeks away.
         let idle = !snap
@@ -1645,6 +1698,34 @@ impl App {
         }
     }
 
+    /// New files in the Inbox, while nobody is looking at the window: a system notification.
+    fn notify_new_offers(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let new: Vec<&Offer> = snap
+            .offers
+            .iter()
+            .filter(|o| !self.known_offers.contains(&o.id))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        // Kept across restarts (an update restarts the app), so each file is announced once.
+        self.known_offers
+            .retain(|id| snap.offers.iter().any(|o| &o.id == id));
+        self.known_offers.extend(new.iter().map(|o| o.id.clone()));
+        if let Some(dir) = &self.data_dir {
+            notify::save_announced(dir, &self.known_offers);
+        }
+        let away = self.hidden
+            || ctx.input(|i| {
+                let v = i.viewport();
+                v.focused == Some(false) || v.minimized == Some(true)
+            });
+        if let (true, true, Some(n)) = (away, snap.notify, &self.notifier) {
+            let (title, body) = offers_notification(snap, &new);
+            n.show(title, body);
+        }
+    }
+
     fn restart_into_update(&mut self, ctx: &egui::Context) {
         self.restart_hidden.store(self.hidden, Ordering::SeqCst);
         self.restart.store(true, Ordering::SeqCst);
@@ -1827,6 +1908,21 @@ impl App {
                 )
             };
             ui.label(RichText::new(text).small().color(MUTED));
+            ui.add_space(6.0);
+            let mut notify = snap.notify;
+            if ui
+                .checkbox(&mut notify, "Notify me of new files in the Inbox")
+                .changed()
+            {
+                self.engine.send(Command::SetNotify(notify));
+            }
+            ui.label(
+                RichText::new(
+                    "While the window is closed or not in front. Clicking the notification opens the Inbox.",
+                )
+                .small()
+                .color(MUTED),
+            );
             ui.add_space(6.0);
             let mut login = snap.start_at_login;
             if ui
@@ -2083,4 +2179,47 @@ fn paint_mark(p: &egui::Painter, c: egui::Pos2, radius: f32) {
     p.circle_filled(c, 44.0 * k, NAVY);
     p.circle_filled(c, 38.0 * k, Color32::from_rgb(0xf8, 0xbb, 0x48));
     p.circle_filled(c, 14.0 * k, NAVY);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(id: &str, from: &str, name: &str, size: u64, files: Option<u32>) -> Offer {
+        Offer {
+            id: id.into(),
+            from_device_id: format!("{from}-ID"),
+            from_name: from.into(),
+            ticket: String::new(),
+            name: name.into(),
+            size,
+            files,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn notifications_say_what_arrived_and_from_whom() {
+        let snap = Snapshot::default();
+        let file = offer("1", "Ann", "report.pdf", 2_500_000, None);
+        let (title, body) = offers_notification(&snap, &[&file]);
+        assert_eq!(title, "New file from Ann");
+        assert!(body.starts_with("report.pdf · 2.4 MiB"), "{body}");
+
+        let folder = offer("2", "Bo", "Photos", 3_000_000_000, Some(120));
+        let (title, body) = offers_notification(&snap, &[&folder]);
+        assert_eq!(title, "New folder from Bo");
+        assert!(body.starts_with("Photos · 120 files, "), "{body}");
+
+        let more = [
+            &file,
+            &folder,
+            &offer("3", "Ann", "b.txt", 1, None),
+            &offer("4", "Cy", "c", 1, None),
+            &offer("5", "Dee", "d", 1, None),
+        ];
+        let (title, body) = offers_notification(&snap, &more);
+        assert_eq!(title, "5 new files in your Inbox");
+        assert!(body.starts_with("From Ann, Bo and 2 more."), "{body}");
+    }
 }

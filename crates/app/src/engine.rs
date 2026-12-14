@@ -73,6 +73,8 @@ pub struct Snapshot {
     pub background: bool,
     /// Start in the background when the user logs in.
     pub start_at_login: bool,
+    /// A system notification for new Inbox files while the window is closed or not in front.
+    pub notify: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -198,6 +200,7 @@ pub enum Command {
     SetHelpOthers(bool),
     SetBackground(bool),
     SetStartAtLogin(bool),
+    SetNotify(bool),
     CheckForUpdate,
     /// Invite a contact (Device ID) to watch this screen.
     ShareScreen(String),
@@ -314,6 +317,8 @@ struct Saved {
     /// themselves.
     #[serde(default)]
     start_at_login: Option<bool>,
+    #[serde(default = "yes")]
+    notify: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +362,7 @@ impl Saved {
                 help_others: true,
                 background: true,
                 start_at_login: None,
+                notify: true,
             })
     }
 }
@@ -435,6 +441,7 @@ struct Engine {
     help_others: bool,
     background: bool,
     start_at_login: bool,
+    notify: bool,
 }
 
 struct Inputs {
@@ -547,6 +554,7 @@ impl Engine {
             help_others: saved.help_others,
             background: saved.background,
             start_at_login: saved.start_at_login.unwrap_or_else(update::supported),
+            notify: saved.notify,
         }
     }
 
@@ -612,6 +620,7 @@ impl Engine {
             help_others: self.help_others,
             background: self.background,
             start_at_login: Some(self.start_at_login),
+            notify: self.notify,
         };
         let result = serde_json::to_vec_pretty(&saved)
             .map_err(anyhow::Error::from)
@@ -732,6 +741,7 @@ impl Engine {
                 | Command::SetHelpOthers(_)
                 | Command::SetBackground(_)
                 | Command::SetStartAtLogin(_)
+                | Command::SetNotify(_)
                 | Command::CheckForUpdate
                 | Command::Pause(_)
                 | Command::Remove(_)
@@ -892,6 +902,10 @@ impl Engine {
             }
             Command::SetDownloadDir(dir) => {
                 self.download_dir = dir;
+                self.save();
+            }
+            Command::SetNotify(on) => {
+                self.notify = on;
                 self.save();
             }
             Command::SetBackground(on) => {
@@ -1409,6 +1423,7 @@ impl Engine {
             snap.help_others = self.help_others;
             snap.background = self.background;
             snap.start_at_login = self.start_at_login;
+            snap.notify = self.notify;
         }
         (self.repaint)();
     }
