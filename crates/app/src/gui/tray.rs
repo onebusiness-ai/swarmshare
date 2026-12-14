@@ -13,6 +13,8 @@ use tray_icon::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
     Show,
+    /// A notification was clicked: show the window on the Inbox.
+    Inbox,
     Quit,
 }
 
