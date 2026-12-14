@@ -1,11 +1,15 @@
 //! Serving side: answers manifest and chunk requests for shared files.
+//!
+//! Besides what this device shares itself, it serves what it has received (and, while a
+//! download runs, the parts already verified), so contacts fetching the same file can get
+//! pieces from it too. Every chunk is checked against its hash before it is sent.
 
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -15,7 +19,7 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
-use swarmshare_proto::{Manifest, Request, Response, ShareId};
+use swarmshare_proto::{Manifest, Request, Response, ShareId, have_bits};
 use tracing::{debug, info, warn};
 
 use crate::{coordinator::Gate, fileio, net};
@@ -43,7 +47,9 @@ struct Inner {
 pub struct Share {
     pub id: ShareId,
     pub manifest: Manifest,
-    store: fileio::Store,
+    store: Arc<fileio::Store>,
+    /// Which chunks are there, for a download still running; `None` when complete.
+    have: Option<Arc<Have>>,
     /// For a folder: the encoded file list.
     list: Option<Vec<u8>>,
     /// For a folder: how many files it has.
@@ -56,7 +62,38 @@ pub struct Share {
     peers: Mutex<HashSet<EndpointId>>,
 }
 
+/// Which chunks of a download are verified and written, shared with the provider.
+#[derive(Debug)]
+pub struct Have(Vec<AtomicBool>);
+
+impl Have {
+    pub fn new(done: &[bool]) -> Self {
+        Self(done.iter().map(|d| AtomicBool::new(*d)).collect())
+    }
+
+    pub fn set(&self, index: u64) {
+        if let Some(b) = self.0.get(index as usize) {
+            b.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn get(&self, index: u64) -> bool {
+        self.0
+            .get(index as usize)
+            .is_some_and(|b| b.load(Ordering::Acquire))
+    }
+
+    fn bits(&self) -> Vec<u8> {
+        have_bits(self.0.iter().map(|b| b.load(Ordering::Acquire)))
+    }
+}
+
 impl Share {
+    /// False while it is still being downloaded.
+    pub fn is_complete(&self) -> bool {
+        self.have.is_none()
+    }
+
     pub fn served_bytes(&self) -> u64 {
         self.served.load(Ordering::Relaxed)
     }
@@ -89,7 +126,8 @@ impl Provider {
             Ok(Share {
                 id: source.manifest.id(),
                 manifest: source.manifest,
-                store: source.store,
+                store: Arc::new(source.store),
+                have: None,
                 list,
                 files,
                 skipped: source.skipped,
@@ -103,6 +141,46 @@ impl Provider {
             .entry(share.id)
             .or_insert_with(|| Arc::new(share))
             .clone())
+    }
+
+    /// Serves a share whose data is already known to match `manifest`: a download, while it
+    /// runs (with `have`) or once complete. A complete share replaces a partial one, never
+    /// the other way round.
+    pub fn add_store(
+        &self,
+        manifest: Manifest,
+        store: Arc<fileio::Store>,
+        list: Option<Vec<u8>>,
+        files: Option<u32>,
+        have: Option<Arc<Have>>,
+    ) -> Arc<Share> {
+        let share = Arc::new(Share {
+            id: manifest.id(),
+            manifest,
+            store,
+            have,
+            list,
+            files,
+            skipped: 0,
+            served: AtomicU64::new(0),
+            peers: Mutex::default(),
+        });
+        let mut shares = self.inner.shares.write().expect("poisoned");
+        match shares.get(&share.id) {
+            Some(old) if old.is_complete() && !share.is_complete() => old.clone(),
+            _ => {
+                shares.insert(share.id, share.clone());
+                share
+            }
+        }
+    }
+
+    /// Stops serving a download that hasn't finished; a complete share stays.
+    pub fn remove_partial(&self, id: &ShareId) {
+        let mut shares = self.inner.shares.write().expect("poisoned");
+        if shares.get(id).is_some_and(|s| !s.is_complete()) {
+            shares.remove(id);
+        }
     }
 
     /// Stops serving a share. Downloads in progress fail with "not sharing".
@@ -165,9 +243,18 @@ impl Provider {
     ) -> Result<()> {
         let request: Request = net::read_frame(&mut recv, MAX_REQUEST).await?;
         let share = match &request {
-            Request::GetManifest { share } | Request::GetChunk { share, .. } => self.get(share),
+            Request::GetManifest { share }
+            | Request::GetChunk { share, .. }
+            | Request::GetHave { share } => self.get(share),
         };
         match (request, share) {
+            (Request::GetHave { .. }, Some(share)) => {
+                let bits = match &share.have {
+                    Some(have) => have.bits(),
+                    None => have_bits(share.manifest.data_chunks().iter().map(|_| true)),
+                };
+                net::write_frame(&mut send, &Response::Have(bits)).await?;
+            }
             (Request::GetManifest { .. }, Some(share)) => {
                 share.peers.lock().expect("poisoned").insert(peer);
                 net::write_frame(&mut send, &Response::Manifest(share.manifest.clone())).await?;
@@ -181,7 +268,8 @@ impl Provider {
                 send.write_all(list).await?;
             }
             (Request::GetChunk { index, .. }, Some(share))
-                if index < share.manifest.data_chunks().len() as u64 =>
+                if index < share.manifest.data_chunks().len() as u64
+                    && share.have.as_ref().is_none_or(|h| h.get(index)) =>
             {
                 let s = share.clone();
                 let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {

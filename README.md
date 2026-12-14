@@ -11,8 +11,11 @@ connection drops, it picks up exactly where it left off.
   punching when possible, an end-to-end encrypted relay when not.
 - **Verified and resumable.** Files move in 1 MiB chunks, each checked with BLAKE3 before it
   counts. Downloads survive restarts and network changes.
-- **Fast.** Chunks download over parallel streams. Swarm downloads (from every contact who
-  already has a file, at once) are on the roadmap.
+- **Swarm speed.** When several of your contacts have the same file, you download different
+  pieces from each of them at once, including from contacts still downloading it themselves.
+  If the sender goes offline, a contact who has the file can stand in. Only mutual contacts
+  take part, and each piece is checked against its hash as always. (Turn off sharing what you
+  received in Settings.)
 - **Screen sharing.** Show your screen to a contact, and let them control it if you allow it. The
   picture only ever travels directly between the two devices. Share from macOS 12.3+ or Windows;
   watch from anywhere.
