@@ -6,7 +6,7 @@ use iroh::PublicKey;
 use swarmshare_proto::sync::FolderId;
 
 use super::*;
-use crate::sync::{FolderView, InviteView};
+use crate::sync::{FolderView, Folders, InviteView};
 
 /// The "share a folder" or "members" editor.
 pub struct FolderEdit {
@@ -17,10 +17,20 @@ pub struct FolderEdit {
     members: BTreeMap<PublicKey, (bool, bool)>,
 }
 
+/// A place picked for a folder that already has files: waits for the user's OK.
+struct Place {
+    folder: FolderId,
+    root: PathBuf,
+    can_edit: bool,
+    /// Moving a folder this device has joined, rather than accepting an invitation.
+    moving: bool,
+}
+
 #[derive(Default)]
 pub struct FoldersUi {
     edit: Option<FolderEdit>,
     confirm_leave: Option<FolderId>,
+    confirm_place: Option<Place>,
     error: Option<String>,
 }
 
@@ -172,20 +182,87 @@ impl App {
                     if secondary(ui, "Decline") {
                         self.engine.folders.decline(i.folder);
                     }
-                    if primary(ui, "Accept…", true)
-                        && let Some(parent) = rfd::FileDialog::new()
-                            .set_title(format!("Where should \u{201c}{}\u{201d} go?", i.name))
-                            .pick_folder()
-                    {
-                        self.folders.error = self
-                            .engine
-                            .folders
-                            .accept(i.folder, parent.join(&i.name))
-                            .err()
-                            .map(|e| format!("{e:#}"));
+                    if self.folders.confirm_place.is_none() && primary(ui, "Accept…", true) {
+                        self.pick_place(i.folder, &i.name, i.can_edit, false);
                     }
                 });
             });
+            self.place_warning(ui, i.folder, &i.name);
+        });
+    }
+
+    /// Asks where a folder should go. A place that already has files needs the user's OK first.
+    fn pick_place(&mut self, folder: FolderId, name: &str, can_edit: bool, moving: bool) {
+        let title = if moving {
+            format!("Where should \u{201c}{name}\u{201d} go from now on?")
+        } else {
+            format!("Where should \u{201c}{name}\u{201d} go?")
+        };
+        let Some(picked) = rfd::FileDialog::new().set_title(title).pick_folder() else {
+            return;
+        };
+        let place = Place {
+            folder,
+            root: Folders::target(&picked, name),
+            can_edit,
+            moving,
+        };
+        if Folders::has_files(&place.root) {
+            self.folders.error = None;
+            self.folders.confirm_place = Some(place);
+        } else {
+            self.place(place);
+        }
+    }
+
+    fn place(&mut self, p: Place) {
+        let folders = &self.engine.folders;
+        let r = if p.moving {
+            folders.move_to(p.folder, p.root)
+        } else {
+            folders.accept(p.folder, p.root)
+        };
+        self.folders.error = r.err().map(|e| format!("{e:#}"));
+    }
+
+    /// The warning about a picked place that already has files, with its buttons.
+    fn place_warning(&mut self, ui: &mut Ui, folder: FolderId, name: &str) {
+        let Some(p) = self
+            .folders
+            .confirm_place
+            .as_ref()
+            .filter(|p| p.folder == folder)
+        else {
+            return;
+        };
+        let others = if p.can_edit {
+            "The files already in it will also be shared with the other members."
+        } else {
+            "The files already in it stay on this computer only: you can only receive in this folder."
+        };
+        let text = format!(
+            "{} already exists and has files in it. Files there with the same names as shared \
+             ones may be overwritten by the shared versions: yours are kept, either next to them \
+             with \u{201c}(conflict \u{2026})\u{201d} in the name or in the hidden \
+             .swarmshare-versions folder for 30 days. {others}",
+            p.root.display()
+        );
+        ui.add_space(4.0);
+        ui.label(RichText::new(text).small().color(WARN));
+        let yes = if p.moving {
+            format!("Move \u{201c}{name}\u{201d} here")
+        } else {
+            format!("Join \u{201c}{name}\u{201d} here")
+        };
+        ui.horizontal(|ui| {
+            if danger(ui, &yes)
+                && let Some(p) = self.folders.confirm_place.take()
+            {
+                self.place(p);
+            }
+            if secondary(ui, "Cancel") {
+                self.folders.confirm_place = None;
+            }
         });
     }
 
@@ -228,6 +305,13 @@ impl App {
                         if secondary(ui, text) {
                             self.folders.confirm_leave = Some(f.id);
                         }
+                        if !f.mine
+                            && !f.removed
+                            && self.folders.confirm_place.is_none()
+                            && secondary(ui, "Move…")
+                        {
+                            self.pick_place(f.id, &f.name, f.can_edit, true);
+                        }
                         if f.mine && !f.removed && secondary(ui, "Members") {
                             self.folders.error = None;
                             self.folders.edit = Some(FolderEdit {
@@ -247,6 +331,7 @@ impl App {
                     }
                 });
             });
+            self.place_warning(ui, f.id, &f.name);
             if self.folders.confirm_leave == Some(f.id) {
                 let text = if f.mine {
                     "Everyone stops receiving changes. Files stay on every device."

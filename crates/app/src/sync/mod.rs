@@ -481,19 +481,51 @@ impl Folders {
         Ok(id)
     }
 
-    /// Joins a folder someone shared, keeping it in `root`.
-    pub fn accept(&self, folder: FolderId, root: PathBuf) -> Result<()> {
-        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        let root = std::fs::canonicalize(&root)?;
-        let mut st = self.lock();
-        for s in st.folders.values() {
+    /// Where a folder called `name` goes when the user picks `picked`: in it, unless the
+    /// picked folder already has that name (then it's the folder itself).
+    pub fn target(picked: &Path, name: &str) -> PathBuf {
+        if picked.file_name().is_some_and(|n| n == name) {
+            picked.to_owned()
+        } else {
+            picked.join(name)
+        }
+    }
+
+    /// Whether `root` exists with files in it (ignoring the system's own hidden files).
+    pub fn has_files(root: &Path) -> bool {
+        std::fs::read_dir(root).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                let n = e.file_name();
+                !matches!(
+                    n.to_str(),
+                    Some(".DS_Store" | ".localized" | "desktop.ini" | "Thumbs.db")
+                )
+            })
+        })
+    }
+
+    /// Creates `root` if needed, and checks it doesn't overlap another shared folder.
+    fn check_root(st: &State, root: &Path, except: Option<FolderId>) -> Result<PathBuf> {
+        std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+        let root = std::fs::canonicalize(root)?;
+        for s in st.folders.values().filter(|s| Some(s.folder.id) != except) {
             let other = &s.folder.root;
             ensure!(
                 !root.starts_with(other) && !other.starts_with(&root),
-                "{} is inside another shared folder",
-                root.display()
+                "{} overlaps another shared folder ({})",
+                root.display(),
+                other.display()
             );
         }
+        Ok(root)
+    }
+
+    /// Joins a folder someone shared, keeping it in `root`. Files already in `root` stay, and
+    /// an editor's are shared with the others. One with the same name as a shared file but
+    /// other content is kept as a conflict copy or in `.swarmshare-versions`.
+    pub fn accept(&self, folder: FolderId, root: PathBuf) -> Result<()> {
+        let mut st = self.lock();
+        let root = Self::check_root(&st, &root, None)?;
         let i = st
             .invites
             .iter()
@@ -509,6 +541,47 @@ impl Folders {
         drop(st);
         self.spawn_worker(folder);
         self.0.dial_now.notify_one();
+        self.repaint();
+        Ok(())
+    }
+
+    /// Keeps a folder this device joined in another place from now on, as if it had been
+    /// accepted there. The files in the old place stay where they are.
+    pub fn move_to(&self, folder: FolderId, root: PathBuf) -> Result<()> {
+        let mut st = self.lock();
+        let root = Self::check_root(&st, &root, Some(folder))?;
+        let slot = st.folders.get(&folder).context("no such folder")?;
+        ensure!(
+            slot.folder.membership.owner != self.me(),
+            "your own shared folder can't be moved; stop sharing it and share the new place"
+        );
+        if slot.folder.root == root {
+            return Ok(());
+        }
+        let f = Folder::new(root, slot.folder.signed_membership.clone())?;
+        let old = st.folders.remove(&folder).context("no such folder")?;
+        old.wake.notify_one();
+        drop(st);
+        // Starts there once the old worker has stopped, so only one works on the folder.
+        let this = self.clone();
+        let wake = old.wake;
+        drop(old.folder);
+        self.spawn(async move {
+            let start = Instant::now();
+            while Arc::strong_count(&wake) > 1 && start.elapsed() < Duration::from_secs(60) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if let Err(e) = f.save(&this.0.data_dir) {
+                warn!("moving a shared folder: {e:#}");
+            }
+            let mut st = this.lock();
+            st.folders.insert(folder, Slot::new(f));
+            this.hello_all(&mut st);
+            drop(st);
+            this.spawn_worker(folder);
+            this.0.dial_now.notify_one();
+            this.repaint();
+        });
         self.repaint();
         Ok(())
     }
@@ -849,7 +922,6 @@ impl Folders {
                     membership_version: s.folder.membership.version,
                     epoch: s.folder.epoch,
                 })
-                .filter(|_| true)
                 .filter(|f| st.folders[&f.folder].folder.membership.is_member(peer))
                 .collect(),
         }
@@ -897,12 +969,14 @@ impl Folders {
                         });
                     }
                 }
-                // A folder newly in common: say so, so the peer asks for this side's changes too.
+                // A folder newly in common, or whose history started over on the peer (it was
+                // moved or rebuilt there): say so, so the peer asks for this side's changes too.
                 let mine = |f: &FolderId| st.folders.get(f).is_some_and(|s| !s.folder.removed);
-                let new_in_common = st
-                    .peers
-                    .get(&peer)
-                    .is_some_and(|p| has.keys().any(|f| mine(f) && !p.has.contains_key(f)));
+                let new_in_common = st.peers.get(&peer).is_some_and(|p| {
+                    has.iter().any(|(f, t)| {
+                        mine(f) && p.has.get(f).is_none_or(|old| old.epoch != t.epoch)
+                    })
+                });
                 if new_in_common {
                     let _ = out.send(self.hello_for(&st, &peer));
                 }
@@ -1148,7 +1222,9 @@ impl Folders {
         let mut pruned: Option<Instant> = None;
         loop {
             let active = match self.lock().folders.get(&id) {
+                // Gone, or moved: a new worker looks after it.
                 None => return,
+                Some(s) if !Arc::ptr_eq(&s.wake, &wake) => return,
                 Some(s) => !s.folder.removed,
             };
             if active {
@@ -1787,6 +1863,86 @@ mod tests {
         join(&b, &[&a], id).await;
         join(&c, &[&a], id).await;
         (a, b, c, id)
+    }
+
+    /// B accepts into a folder that already has files: the same name, different content,
+    /// and a file A doesn't have.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn joining_a_folder_that_already_has_files() {
+        let book = Book::default();
+        let (a, b) = (device(&book).await, device(&book).await);
+        befriend(&a, &b);
+        write(&a, "hello.txt", "from a");
+        write(&b, "hello.txt", "b's own");
+        write(&b, "notes.txt", "only b");
+        let id = a
+            .folders
+            .create(a.files.path().join("Shared"), vec![(b.id, true)])
+            .unwrap();
+        join(&b, &[&a], id).await;
+        // Nothing is lost: both settle on the same hello.txt files, and each side's own
+        // version is kept, as a shared conflict copy or in its .swarmshare-versions. B's other
+        // file reaches A.
+        let files = |root: &Path| {
+            let mut v: Vec<String> = fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("hello"))
+                .filter_map(|e| fs::read_to_string(e.path()).ok())
+                .collect();
+            v.sort();
+            v
+        };
+        let shared = |d: &Device| files(&d.files.path().join("Shared"));
+        let kept = |d: &Device, text: &str| {
+            let root = d.files.path().join("Shared");
+            files(&root)
+                .into_iter()
+                .chain(files(&root.join(swarmshare_proto::sync::VERSIONS_DIR)))
+                .any(|t| t == text)
+        };
+        until("both in step", &[&a, &b], || {
+            !shared(&a).is_empty()
+                && shared(&a) == shared(&b)
+                && kept(&a, "from a")
+                && kept(&b, "b's own")
+                && read(&a, "notes.txt").as_deref() == Some("only b")
+        })
+        .await;
+
+        // B moves it to a place with files of its own.
+        let elsewhere = b.files.path().join("Elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("moved.txt"), "found later").unwrap();
+        b.folders.move_to(id, elsewhere.clone()).unwrap();
+        until("in step from the new place", &[&a, &b], || {
+            files(&elsewhere) == shared(&a)
+                && read(&a, "moved.txt").as_deref() == Some("found later")
+        })
+        .await;
+        let (folders, _) = b.folders.view();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].root, fs::canonicalize(&elsewhere).unwrap());
+        // The old place is left as it was, and A can't move its own folder.
+        assert_eq!(read(&b, "notes.txt").as_deref(), Some("only b"));
+        assert!(a.folders.move_to(id, a.files.path().join("x")).is_err());
+    }
+
+    #[test]
+    fn a_picked_folder_with_the_same_name_is_used_itself() {
+        let home = Path::new("/Users/jegan");
+        assert_eq!(
+            Folders::target(&home.join("Documents"), "Documents"),
+            home.join("Documents")
+        );
+        assert_eq!(Folders::target(home, "Documents"), home.join("Documents"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Folders::has_files(&dir.path().join("missing")));
+        fs::write(dir.path().join(".DS_Store"), "").unwrap();
+        assert!(!Folders::has_files(dir.path()));
+        fs::write(dir.path().join("a.txt"), "").unwrap();
+        assert!(Folders::has_files(dir.path()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
