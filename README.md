@@ -16,6 +16,12 @@ connection drops, it picks up exactly where it left off.
 - **Screen sharing.** Show your screen to a contact, and let them control it if you allow it. The
   picture only ever travels directly between the two devices. Share from macOS 12.3+ or Windows;
   watch from anywhere.
+- **Shared folders.** Share a folder with contacts and it stays the same on every device: what
+  anyone adds, changes or deletes reaches everyone, passing through members who are each other's
+  contacts. Files go directly from device to device; no server keeps a copy. The owner decides
+  who may change it and who only receives. When two people change a file at once, both versions
+  are kept, and replaced or deleted files stay in `.swarmshare-versions` for 30 days.
+  `swarmshare folders --help` for the command line.
 - **One program.** `swarmshare` opens the desktop app; `swarmshare <command>` is the CLI.
 
 ## Install
