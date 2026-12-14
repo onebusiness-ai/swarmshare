@@ -450,6 +450,14 @@ pub struct FolderState {
     pub epoch: u64,
 }
 
+/// The first frame of every stream says what it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Open {
+    /// The one control stream, opened by whoever connected; [`Message`]s follow both ways.
+    Control,
+    Block(BlockRequest),
+}
+
 /// Asked on a stream of its own; answered by [`BlockResponse`] and the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockRequest {
