@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey, protocol::Router};
 use serde::{Deserialize, Serialize};
 use swarmshare_proto::{
-    ALPN, Ticket,
+    ALPN, ShareId, Ticket,
     api::{
         Contact, ContactState, Offer, SendOfferRequest, normalize_device_id, validate_device_name,
     },
@@ -32,7 +32,7 @@ use crate::{
     coordinator::{self, Coordinator, Gate, Registration},
     get, net,
     screen::{self, Screen},
-    send,
+    seeds, send,
     sync::{self as folders, Folders},
     update,
 };
@@ -66,6 +66,8 @@ pub struct Snapshot {
     pub download_dir: PathBuf,
     pub notices: Vec<Notice>,
     pub update: UpdateView,
+    /// Offer received files to contacts who download them too.
+    pub help_others: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -187,6 +189,8 @@ pub enum Command {
     Rename(String),
     SetDownloadDir(PathBuf),
     SetAutoUpdate(bool),
+    /// Offer received files to contacts who download them too.
+    SetHelpOthers(bool),
     CheckForUpdate,
     /// Invite a contact (Device ID) to watch this screen.
     ShareScreen(String),
@@ -289,6 +293,8 @@ struct Saved {
     shares: Vec<SavedShare>,
     #[serde(default)]
     transfers: Vec<SavedTransfer>,
+    #[serde(default = "yes")]
+    help_others: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +335,7 @@ impl Saved {
                 auto_update: true,
                 shares: Vec::new(),
                 transfers: Vec::new(),
+                help_others: true,
             })
     }
 }
@@ -404,6 +411,7 @@ struct Engine {
     pending: Vec<Command>,
     polling: bool,
     update: UpdateView,
+    help_others: bool,
 }
 
 struct Inputs {
@@ -513,6 +521,7 @@ impl Engine {
                 auto: saved.auto_update,
                 ..UpdateView::default()
             },
+            help_others: saved.help_others,
         }
     }
 
@@ -575,6 +584,7 @@ impl Engine {
                 })
                 .collect(),
             transfers: self.transfers.iter().map(|t| t.saved.clone()).collect(),
+            help_others: self.help_others,
         };
         let result = serde_json::to_vec_pretty(&saved)
             .map_err(anyhow::Error::from)
@@ -651,6 +661,24 @@ impl Engine {
         for key in self.shares.iter().map(|s| s.key).collect::<Vec<_>>() {
             self.hash_share(key);
         }
+        if self.help_others {
+            let net = self.net.as_ref().expect("just set");
+            let (dir, provider, coord) = (
+                self.cfg.data_dir.clone(),
+                net.provider.clone(),
+                net.coord.clone(),
+            );
+            tokio::spawn(async move {
+                let served = tokio::task::spawn_blocking(move || seeds::serve_all(&dir, &provider))
+                    .await
+                    .unwrap_or_default();
+                for share in served {
+                    if let Err(e) = coord.announce(share, true).await {
+                        debug!("announce failed: {e:#}");
+                    }
+                }
+            });
+        }
         let resume: Vec<u64> = self
             .transfers
             .iter()
@@ -674,6 +702,7 @@ impl Engine {
             cmd,
             Command::SetDownloadDir(_)
                 | Command::SetAutoUpdate(_)
+                | Command::SetHelpOthers(_)
                 | Command::CheckForUpdate
                 | Command::Pause(_)
                 | Command::Remove(_)
@@ -759,6 +788,16 @@ impl Engine {
                     if let Some(task) = t.task.take() {
                         task.abort();
                     }
+                    if let Ok(ticket) = t.saved.ticket.parse::<Ticket>() {
+                        seeds::remove(&self.cfg.data_dir, &ticket.share);
+                        let own = self
+                            .shares
+                            .iter()
+                            .any(|s| s.share.as_ref().is_some_and(|s| s.id == ticket.share));
+                        if let (Some(net), false) = (&self.net, own) {
+                            net.provider.remove(&ticket.share);
+                        }
+                    }
                     if t.saved.state != TransferState::Done
                         && let Some(part) = t.progress.borrow().part_path.clone()
                     {
@@ -824,6 +863,27 @@ impl Engine {
             }
             Command::SetDownloadDir(dir) => {
                 self.download_dir = dir;
+                self.save();
+            }
+            Command::SetHelpOthers(on) => {
+                self.help_others = on;
+                if !on {
+                    seeds::remove_all(&self.cfg.data_dir);
+                    if let Some(net) = &self.net {
+                        let own: HashSet<ShareId> = self
+                            .shares
+                            .iter()
+                            .filter_map(|s| s.share.as_ref())
+                            .map(|s| s.id)
+                            .collect();
+                        for share in net.provider.shares() {
+                            if !own.contains(&share.id) {
+                                net.provider.remove(&share.id);
+                            }
+                        }
+                    }
+                }
+                // Turned on: files received from now on are offered.
                 self.save();
             }
             Command::SetAutoUpdate(on) => {
@@ -954,6 +1014,9 @@ impl Engine {
             gate: self.gate.clone(),
             progress: Some(tx),
             unique_name: true,
+            tracker: Some(get::Tracker::Coordinator(Box::new(net.coord.clone()))),
+            provider: self.help_others.then(|| net.provider.clone()),
+            seed_dir: self.help_others.then(|| self.cfg.data_dir.clone()),
         };
         let (endpoint, events) = (net.endpoint.clone(), self.events.clone());
         t.task = Some(tokio::spawn(async move {
@@ -1006,7 +1069,7 @@ impl Engine {
         for share in net.provider.shares() {
             let coord = net.coord.clone();
             tokio::spawn(async move {
-                if let Err(e) = coord.announce(share.id, true).await {
+                if let Err(e) = coord.announce(share.id, share.is_complete()).await {
                     debug!("announce failed: {e:#}");
                 }
             });
@@ -1301,6 +1364,7 @@ impl Engine {
             snap.download_dir = self.download_dir.clone();
             snap.notices = self.notices.clone();
             snap.update = self.update.clone();
+            snap.help_others = self.help_others;
         }
         (self.repaint)();
     }

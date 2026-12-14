@@ -87,6 +87,10 @@ Publish packages first and `release.json` last.
 - Everything received from a peer is untrusted: validate manifests and file names
   (`swarmshare_proto::validate_file_name`), bound all lengths (`MAX_FRAME`, `MAX_CHUNK_SIZE`),
   and verify every chunk hash before it counts as done.
+- Swarm downloads (`get.rs`): sources are the ticket's sender plus the tracker's peers (mutual
+  contacts only, checked again with the `Gate`). Downloaders serve verified chunks while running
+  (`send::Have`, `Request::GetHave`) and the whole file afterwards (`seeds.rs`), unless "help
+  contacts" is off in Settings. Older providers drop `GetHave`: treat them as complete.
 - Folders (`crates/proto/src/folder.rs`) are one chunked stream plus a file list sent as an extra chunk
   (`Manifest::FOLDER_VERSION`). Single files keep `Manifest::VERSION`, which 0.2+ apps can receive.
   Never follow links when sending, and never open a path from a list before `FileList::validate`.

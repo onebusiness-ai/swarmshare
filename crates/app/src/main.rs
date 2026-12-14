@@ -14,6 +14,7 @@ mod get;
 mod gui;
 mod net;
 mod screen;
+mod seeds;
 mod send;
 mod sync;
 mod update;
@@ -542,8 +543,14 @@ async fn run_cli(cli: Cli) -> Result<()> {
             parallel,
         }) => {
             let ticket: Ticket = ticket.parse()?;
-            let (gate, _, relay) = transfer_setup(&cli, &data_dir, &key).await?;
+            let (gate, coord, relay) = transfer_setup(&cli, &data_dir, &key).await?;
             let endpoint = net::bind(key, relay).await?;
+            // Contacts fetching the same thing can get the parts already here.
+            let provider = send::Provider::new(gate.clone());
+            let router = Router::builder(endpoint.clone())
+                .accept(ALPN, provider.clone())
+                .spawn();
+            net::wait_online(&endpoint, Duration::from_secs(5)).await;
             let opts = get::Options {
                 out_dir: out.clone(),
                 parallel,
@@ -552,9 +559,12 @@ async fn run_cli(cli: Cli) -> Result<()> {
                 gate,
                 progress: None,
                 unique_name: false,
+                tracker: coord.map(|c| get::Tracker::Coordinator(Box::new(c))),
+                provider: Some(provider),
+                seed_dir: None,
             };
             let result = get::download(&endpoint, &ticket, &opts).await;
-            endpoint.close().await;
+            router.shutdown().await.ok();
             let path = result?;
             eprintln!("saved {}", path.display());
         }
@@ -956,6 +966,9 @@ mod tests {
             gate: Gate::Open,
             progress: None,
             unique_name: false,
+            tracker: None,
+            provider: None,
+            seed_dir: None,
         }
     }
 
@@ -1219,5 +1232,176 @@ mod tests {
             .unwrap();
         assert_eq!(tree(&saved), tree(&root));
         router.shutdown().await.unwrap();
+    }
+
+    // ---------- swarm ----------
+
+    /// A device serving `path` (already hashed elsewhere: hashed again here, the same).
+    async fn serve_also(path: &std::path::Path) -> (Router, send::Provider, iroh::EndpointAddr) {
+        let provider = send::Provider::new(Gate::Open);
+        provider.add(path).await.unwrap();
+        let ep = local_endpoint().await;
+        let addr = local_addr(&ep);
+        let router = Router::builder(ep).accept(ALPN, provider.clone()).spawn();
+        (router, provider, addr)
+    }
+
+    fn served(p: &send::Provider) -> u64 {
+        p.shares().iter().map(|s| s.served_bytes()).sum()
+    }
+
+    #[tokio::test]
+    async fn downloads_from_several_devices_at_once() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let path = src.path().join("big.bin");
+        let data = write_random_file(&path, 12 * 1024 * 1024 + 5);
+        let (a, pa, a_addr) = serve_also(&path).await;
+        let (b, pb, b_addr) = serve_also(&path).await;
+        let ticket = Ticket {
+            provider: a_addr,
+            share: pa.shares()[0].id,
+        };
+        let client = local_endpoint().await;
+        let (tx, rx) = tokio::sync::watch::channel(get::Progress::default());
+        let o = get::Options {
+            parallel: 2,
+            tracker: Some(get::Tracker::Fixed(vec![b_addr])),
+            progress: Some(tx),
+            ..opts(dst.path())
+        };
+        let saved = get::download(&client, &ticket, &o).await.unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), data);
+        let (from_a, from_b) = (served(&pa), served(&pb));
+        assert_eq!(from_a + from_b, data.len() as u64);
+        assert!(from_a > 0 && from_b > 0, "a {from_a}, b {from_b}");
+        assert_eq!(rx.borrow().sources, 0, "connections are closed at the end");
+        for r in [a, b] {
+            r.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn another_contact_stands_in_for_a_sender_who_is_gone() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let path = src.path().join("f.bin");
+        let data = write_random_file(&path, 3 * 1024 * 1024);
+        let (gone, pg, gone_addr) = serve_also(&path).await;
+        gone.shutdown().await.unwrap();
+        let (b, _pb, b_addr) = serve_also(&path).await;
+        let ticket = Ticket {
+            provider: gone_addr,
+            share: pg.shares()[0].id,
+        };
+        let client = local_endpoint().await;
+        let o = get::Options {
+            max_attempts: Some(1),
+            tracker: Some(get::Tracker::Fixed(vec![b_addr])),
+            ..opts(dst.path())
+        };
+        let saved = get::download(&client, &ticket, &o).await.unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), data);
+        b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn devices_with_part_of_it_serve_only_that_part() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let path = src.path().join("f.bin");
+        let data = write_random_file(&path, 8 * 1024 * 1024);
+        let (a, pa, a_addr) = serve_also(&path).await;
+        let share = pa.shares()[0].clone();
+        // B holds the even chunks only (its "download" is half done).
+        let pb = send::Provider::new(Gate::Open);
+        let chunks = share.manifest.data_chunks().len();
+        let done: Vec<bool> = (0..chunks).map(|i| i % 2 == 0).collect();
+        let store = fileio::open_received(&path, &share.manifest, None).unwrap();
+        pb.add_store(
+            share.manifest.clone(),
+            Arc::new(store),
+            None,
+            None,
+            Some(Arc::new(send::Have::new(&done))),
+        );
+        let ep = local_endpoint().await;
+        let b_addr = local_addr(&ep);
+        let b = Router::builder(ep).accept(ALPN, pb.clone()).spawn();
+
+        let client = local_endpoint().await;
+        let o = get::Options {
+            parallel: 1,
+            tracker: Some(get::Tracker::Fixed(vec![b_addr])),
+            ..opts(dst.path())
+        };
+        let ticket = Ticket {
+            provider: a_addr,
+            share: share.id,
+        };
+        let saved = get::download(&client, &ticket, &o).await.unwrap();
+        assert_eq!(std::fs::read(saved).unwrap(), data);
+        let from_b = served(&pb);
+        assert!(from_b > 0, "B was asked for nothing");
+        assert!(from_b <= 4 * 1024 * 1024, "B served chunks it doesn't have");
+        assert_eq!(served(&pa) + from_b, data.len() as u64);
+        for r in [a, b] {
+            r.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn received_files_are_offered_on_and_after_a_restart() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let path = src.path().join("f.bin");
+        write_random_file(&path, 2 * 1024 * 1024 + 7);
+        let (a, ticket) = serve(&path).await;
+        let mine = send::Provider::new(Gate::Open);
+        let client = local_endpoint().await;
+        let o = get::Options {
+            provider: Some(mine.clone()),
+            seed_dir: Some(data_dir.path().to_owned()),
+            ..opts(dst.path())
+        };
+        let saved = get::download(&client, &ticket, &o).await.unwrap();
+        let offered = mine.get(&ticket.share).expect("offered once received");
+        assert!(offered.is_complete());
+        a.shutdown().await.unwrap();
+
+        // A third device gets it from the one that received it.
+        let ep = client;
+        let c_addr = local_addr(&ep);
+        let c = Router::builder(ep).accept(ALPN, mine.clone()).spawn();
+        let other = tempfile::tempdir().unwrap();
+        let third = local_endpoint().await;
+        let again = get::download(
+            &third,
+            &Ticket {
+                provider: c_addr,
+                share: ticket.share,
+            },
+            &opts(other.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(again).unwrap(),
+            std::fs::read(&saved).unwrap()
+        );
+        c.shutdown().await.unwrap();
+
+        // After a restart: offered again from the saved record, without hashing.
+        let restarted = send::Provider::new(Gate::Open);
+        assert_eq!(
+            seeds::serve_all(data_dir.path(), &restarted),
+            vec![ticket.share]
+        );
+        // Gone from disk: forgotten.
+        std::fs::remove_file(&saved).unwrap();
+        let after = send::Provider::new(Gate::Open);
+        assert!(seeds::serve_all(data_dir.path(), &after).is_empty());
+        assert!(seeds::serve_all(data_dir.path(), &after).is_empty());
     }
 }

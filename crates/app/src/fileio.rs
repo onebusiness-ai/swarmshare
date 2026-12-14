@@ -349,6 +349,35 @@ fn make_executable(_file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Opens a received file or folder for reading, trusting that it matches `manifest` (every
+/// chunk read is checked against its hash before it is sent anywhere). Nothing is created.
+///
+/// `list` must be validated.
+pub fn open_received(
+    path: &Path,
+    manifest: &Manifest,
+    list: Option<&FileList>,
+) -> io::Result<Store> {
+    match list {
+        Some(list) => {
+            if !path.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the folder is gone",
+                ));
+            }
+            Ok(Store::Folder(spans(path, list)))
+        }
+        None => {
+            let file = File::open(path)?;
+            if file.metadata()?.len() != manifest.size {
+                return Err(io::Error::other("the file has changed"));
+            }
+            Ok(Store::File(file))
+        }
+    }
+}
+
 /// Lays out a folder for downloading into `root`: every file at its full size. Returns
 /// whether `root` was there before, i.e. may already hold some of the data.
 ///

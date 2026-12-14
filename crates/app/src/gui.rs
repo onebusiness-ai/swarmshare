@@ -1057,10 +1057,14 @@ impl App {
                         .color(WARN)
                     }
                     (TransferState::Running, Phase::Transferring) => RichText::new(format!(
-                        "{} of {} · {}/s{}",
+                        "{} of {} · {}/s{}{}",
                         human(done),
                         human(total),
                         get::human(p.rate),
+                        match p.sources {
+                            0 | 1 => String::new(),
+                            n => format!(" · from {n} devices"),
+                        },
                         eta(total.saturating_sub(done), p.rate)
                     ))
                     .color(MUTED),
@@ -1618,6 +1622,21 @@ impl App {
                     let _ = opener::open(&snap.download_dir);
                 }
             });
+            ui.add_space(6.0);
+            let mut help = snap.help_others;
+            if ui
+                .checkbox(&mut help, "Help contacts download files you've received")
+                .changed()
+            {
+                self.engine.send(Command::SetHelpOthers(help));
+            }
+            ui.label(
+                RichText::new(
+                    "Contacts who download the same file can get parts of it from you too, while SwarmShare is open. Only your mutual contacts can ask, and only for files they were sent themselves.",
+                )
+                .small()
+                .color(MUTED),
+            );
         });
 
         if update::supported() {

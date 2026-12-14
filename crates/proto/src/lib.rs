@@ -231,6 +231,9 @@ pub enum Request {
     GetManifest { share: ShareId },
     /// Responds with a [`Response`] frame followed by the raw chunk bytes.
     GetChunk { share: ShareId, index: u64 },
+    /// Which chunks the provider holds: [`Response::Have`]. Added in 0.8; older providers
+    /// fail the stream, and only ever serve complete shares.
+    GetHave { share: ShareId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +245,33 @@ pub enum Response {
     },
     NotFound,
     Error(String),
+    /// One bit per data chunk, lowest bit of the first byte first (see [`have_bits`]).
+    Have(Vec<u8>),
+}
+
+/// Packs which chunks are held into bits, for [`Response::Have`].
+pub fn have_bits(have: impl IntoIterator<Item = bool>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, h) in have.into_iter().enumerate() {
+        if i % 8 == 0 {
+            out.push(0);
+        }
+        if h {
+            *out.last_mut().expect("pushed") |= 1 << (i % 8);
+        }
+    }
+    out
+}
+
+/// Unpacks [`have_bits`] for a share with `chunks` data chunks.
+pub fn have_from_bits(bits: &[u8], chunks: usize) -> Result<Vec<bool>> {
+    ensure!(
+        bits.len() == chunks.div_ceil(8),
+        "wrong number of chunk bits"
+    );
+    Ok((0..chunks)
+        .map(|i| bits[i / 8] & (1 << (i % 8)) != 0)
+        .collect())
 }
 
 /// Encodes a value as a `u32` big-endian length prefix followed by postcard bytes.
@@ -262,6 +292,35 @@ pub fn decode_frame<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn have_bits_round_trip() {
+        let have = [
+            true, false, true, true, false, false, false, true, true, false,
+        ];
+        let bits = have_bits(have);
+        assert_eq!(bits.len(), 2);
+        assert_eq!(have_from_bits(&bits, 10).unwrap(), have);
+        assert!(have_from_bits(&bits, 17).is_err());
+        assert!(have_bits([]).is_empty());
+    }
+
+    #[test]
+    fn requests_from_older_apps_still_decode() {
+        // 0.7 knows only the first two requests; their encoding must not change.
+        let r = Request::GetChunk {
+            share: ShareId([3; 32]),
+            index: 5,
+        };
+        assert_eq!(postcard::to_stdvec(&r).unwrap()[0], 1);
+        assert_eq!(
+            postcard::to_stdvec(&Request::GetHave {
+                share: ShareId([3; 32])
+            })
+            .unwrap()[0],
+            2
+        );
+    }
 
     fn sample_manifest() -> Manifest {
         Manifest {
