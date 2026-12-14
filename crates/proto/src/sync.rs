@@ -30,13 +30,15 @@ pub const ALPN: &[u8] = b"swarmshare/sync/0";
 
 /// Files are hashed and fetched in blocks of this size; the last one may be shorter.
 pub const BLOCK_SIZE: u64 = 1024 * 1024;
-/// Largest file: 1 TiB.
-pub const MAX_BLOCKS: usize = 1 << 20;
+/// Largest file: 256 GiB, so that a record fits in one message.
+pub const MAX_BLOCKS: usize = 1 << 18;
 /// Most members in a folder.
 pub const MAX_MEMBERS: usize = 100;
 pub const MAX_FOLDER_NAME: usize = 255;
 /// Records per [`Message::Records`].
 pub const MAX_RECORDS_PER_MESSAGE: usize = 1000;
+/// Folders in one [`Message::Hello`].
+pub const MAX_FOLDERS: usize = 10_000;
 /// Most devices that have ever changed one file.
 pub const MAX_VECTOR: usize = 256;
 
@@ -144,6 +146,10 @@ impl<T: Serialize + DeserializeOwned + Domain> Signed<T> {
     /// after checking them.
     pub fn trusted(&self) -> Result<T> {
         postcard::from_bytes(&self.bytes).context("malformed signed value")
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        self.bytes.len() + 100
     }
 
     pub fn signer(&self) -> PublicKey {

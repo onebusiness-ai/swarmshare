@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use iroh::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
+use swarmshare_proto::Hash;
 use swarmshare_proto::sync::{
     FileRecord, FolderId, Membership, RecordKind, Relation, Signed, VersionVector, pick, short_id,
 };
@@ -58,6 +59,10 @@ pub struct Folder {
     pub records: BTreeMap<String, Entry>,
     pub needed: BTreeMap<String, Needed>,
     pub stats: HashMap<String, Stat>,
+    /// History position -> path, to serve changes in order.
+    by_seq: BTreeMap<u64, String>,
+    /// Where each block can be read on this device (checked when read).
+    blocks: HashMap<Hash, (String, u32)>,
     /// What each member has told this device so far.
     pub received: HashMap<PublicKey, PeerPos>,
     /// Removed from the folder by its owner: nothing more is exchanged.
@@ -103,6 +108,8 @@ impl Folder {
             ),
             seq: 0,
             records: BTreeMap::new(),
+            by_seq: BTreeMap::new(),
+            blocks: HashMap::new(),
             needed: BTreeMap::new(),
             stats: HashMap::new(),
             received: HashMap::new(),
@@ -170,19 +177,50 @@ impl Folder {
                 },
             );
         }
-        Ok(Self {
+        let mut folder = Self {
             id: membership.folder,
             root: saved.root,
             membership,
             signed_membership: saved.membership,
             epoch: saved.epoch,
             seq: saved.seq,
-            records,
+            records: BTreeMap::new(),
+            by_seq: BTreeMap::new(),
+            blocks: HashMap::new(),
             needed,
             stats: saved.stats.into_iter().collect(),
             received: saved.received.into_iter().collect(),
             removed: saved.removed,
-        })
+        };
+        for e in records.into_values() {
+            folder.index(&e.record, e.seq);
+            folder.records.insert(e.record.path.clone(), e);
+        }
+        Ok(folder)
+    }
+
+    fn index(&mut self, record: &FileRecord, seq: u64) {
+        self.by_seq.insert(seq, record.path.clone());
+        if let RecordKind::File { blocks, .. } = &record.kind {
+            for (i, h) in blocks.iter().enumerate() {
+                self.blocks.insert(*h, (record.path.clone(), i as u32));
+            }
+        }
+    }
+
+    /// Where a block might be found on this device: path, index.
+    pub fn find_block(&self, hash: &Hash) -> Option<(String, usize, u64)> {
+        let (path, i) = self.blocks.get(hash)?;
+        match &self.records.get(path)?.record.kind {
+            RecordKind::File { size, blocks, .. } if blocks.get(*i as usize) == Some(hash) => {
+                Some((
+                    path.clone(),
+                    *i as usize,
+                    RecordKind::block_len(*size, *i as usize),
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// Takes a newer membership from the same owner. Returns whether it changed.
@@ -209,7 +247,8 @@ impl Folder {
             .or_else(|| self.records.get(path).map(|e| (&e.record, &e.signed)))
     }
 
-    /// Records a change made on this device.
+    /// Records a change made on this device. A newer version waiting to be written is
+    /// weighed against it afterwards: this change was made without seeing it.
     pub fn local_change(
         &mut self,
         key: &SecretKey,
@@ -218,8 +257,9 @@ impl Folder {
         modified: u64,
     ) -> Result<()> {
         let mut version = self
-            .latest(path)
-            .map(|(r, _)| r.version.clone())
+            .records
+            .get(path)
+            .map(|e| e.record.version.clone())
             .unwrap_or_default();
         version.bump(short_id(&key.public()));
         let record = FileRecord {
@@ -231,14 +271,25 @@ impl Folder {
             author: key.public(),
         };
         let signed = Signed::sign(&record, key)?;
-        self.needed.remove(path);
+        let pending = self.needed.remove(path);
         self.applied(signed, record);
+        if let Some(n) = pending {
+            let from = n.sources.first().copied().unwrap_or(n.record.author);
+            self.receive(key, from, n.signed)?;
+            if let Some(m) = self.needed.get_mut(path) {
+                m.sources = n.sources;
+            }
+        }
         Ok(())
     }
 
     /// Stores a record as applied and makes it next in this device's history.
     pub fn applied(&mut self, signed: Signed<FileRecord>, record: FileRecord) {
         self.seq += 1;
+        if let Some(old) = self.records.get(&record.path) {
+            self.by_seq.remove(&old.seq);
+        }
+        self.index(&record, self.seq);
         self.records.insert(
             record.path.clone(),
             Entry {
@@ -365,15 +416,10 @@ impl Folder {
     }
 
     /// This device's records after `after`, in order.
-    pub fn records_after(&self, after: u64) -> Vec<(u64, Signed<FileRecord>)> {
-        let mut out: Vec<_> = self
-            .records
-            .values()
-            .filter(|e| e.seq > after)
-            .map(|e| (e.seq, e.signed.clone()))
-            .collect();
-        out.sort_by_key(|e| e.0);
-        out
+    pub fn records_after(&self, after: u64) -> impl Iterator<Item = (u64, &Signed<FileRecord>)> {
+        self.by_seq
+            .range(after + 1..)
+            .map(|(seq, path)| (*seq, &self.records[path].signed))
     }
 
     /// Files and folders this device has, not deleted.
@@ -582,6 +628,25 @@ mod tests {
     }
 
     #[test]
+    fn a_local_edit_made_before_a_newer_one_arrived_is_a_conflict() {
+        let n = net();
+        let (mut owner, mut a) = (folder(&n), folder(&n));
+        owner.local_change(&n.owner, "f", file(1), 10).unwrap();
+        a.receive(&n.a, n.owner.public(), last(&owner, "f"))
+            .unwrap();
+        settle(&mut a);
+        owner.local_change(&n.owner, "f", file(2), 30).unwrap();
+        a.receive(&n.a, n.owner.public(), last(&owner, "f"))
+            .unwrap();
+        // Before it's written, `a` notices its own edit on disk.
+        a.local_change(&n.a, "f", file(3), 20).unwrap();
+        let n2 = &a.needed["f"];
+        assert_eq!(n2.record.kind, file(2));
+        assert!(n2.keep_local_as.is_some());
+        assert_eq!(n2.sources, [n.owner.public()]);
+    }
+
+    #[test]
     fn edits_beat_deletions() {
         let n = net();
         let (mut owner, mut a) = (folder(&n), folder(&n));
@@ -611,7 +676,6 @@ mod tests {
             .unwrap();
         let after: Vec<String> = f
             .records_after(1)
-            .iter()
             .map(|(_, s)| s.trusted().unwrap().path)
             .collect();
         assert_eq!(after, ["b", "c", "a"]);
@@ -619,6 +683,8 @@ mod tests {
         f.save(dir.path()).unwrap();
         let g = Folder::load(&Folder::file(dir.path(), &f.id)).unwrap();
         assert_eq!((g.seq, g.epoch, g.records.len()), (f.seq, f.epoch, 3));
+        assert_eq!(g.records_after(0).count(), 3);
+        assert_eq!(g.find_block(&[1; 32]).unwrap().0, "b");
     }
 
     #[test]
