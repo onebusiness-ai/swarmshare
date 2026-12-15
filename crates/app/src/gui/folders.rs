@@ -235,16 +235,18 @@ impl App {
         else {
             return;
         };
-        let others = if p.can_edit {
-            "The files already in it will also be shared with the other members."
+        let rest = if p.can_edit {
+            "A file there with the same name as a shared one but different content isn't \
+             overwritten: both are kept, one with \u{201c}(conflict \u{2026})\u{201d} in its \
+             name. The files already in it will also be shared with the other members."
         } else {
-            "The files already in it stay on this computer only: you can only receive in this folder."
+            "You can only receive in this folder: a file there with the same name as a shared \
+             one is replaced by the shared version (yours is kept in the hidden \
+             .swarmshare-versions folder for 30 days), and the other files stay on this \
+             computer only."
         };
         let text = format!(
-            "{} already exists and has files in it. Files there with the same names as shared \
-             ones may be overwritten by the shared versions: yours are kept, either next to them \
-             with \u{201c}(conflict \u{2026})\u{201d} in the name or in the hidden \
-             .swarmshare-versions folder for 30 days. {others}",
+            "{} already exists and has files in it. {rest}",
             p.root.display()
         );
         ui.add_space(4.0);
