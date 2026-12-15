@@ -9,6 +9,7 @@
 mod awake;
 mod background;
 mod book;
+mod chat;
 mod coordinator;
 mod engine;
 mod fileio;
