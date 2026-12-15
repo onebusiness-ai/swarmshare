@@ -76,6 +76,8 @@ outside the repo (`~/.config/swarmshare-release/release-key`, never on a server 
 compiled with `SWARMSHARE_UPDATE_KEY` (= `scripts/update-key.pub`) update themselves
 (`crates/app/src/update.rs`); others never do. Replacing that key strands every installed app.
 Publish packages first and `release.json` last.
+Version numbers: fixes bump the patch; features bump the minor, except that after x.9 the major goes
+up (x.9 -> (x+1).0.0). 0.10.x predates this rule, so the next feature release after it is 1.0.0.
 
 ## Conventions
 
