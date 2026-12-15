@@ -91,6 +91,25 @@ pub async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream, max_len: usi
     decode_frame(&body)
 }
 
+/// How a connection's data travels right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Straight between the two devices.
+    Direct,
+    /// Through the relay server, which forwards the encrypted packets and keeps nothing.
+    Relay,
+}
+
+pub fn route(conn: &Connection) -> Option<Route> {
+    conn.paths().iter().find(|p| p.is_selected()).map(|p| {
+        if p.is_relay() {
+            Route::Relay
+        } else {
+            Route::Direct
+        }
+    })
+}
+
 /// Human-readable description of the connection's current network path.
 pub fn describe_path(conn: &Connection) -> String {
     match conn.paths().iter().find(|p| p.is_selected()) {

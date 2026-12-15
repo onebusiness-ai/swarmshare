@@ -25,11 +25,25 @@ pub const ALPN: &[u8] = b"swarmshare/chat/0";
 
 const MESSAGE_DOMAIN: &[u8] = b"swarmshare/chat/message/0\n";
 const DIRECT_DOMAIN: &[u8] = b"swarmshare/chat/direct/0\n";
+const GROUP_ID_DOMAIN: &[u8] = b"swarmshare/chat/group-id/0\n";
+const GROUP_DOMAIN: &[u8] = b"swarmshare/chat/group/0\n";
 
 /// Longest text, in bytes.
 pub const MAX_TEXT: usize = 32 * 1024;
-/// Longest encoded body (text plus a little room for the rest).
-pub const MAX_BODY: usize = MAX_TEXT + 1024;
+/// Largest thumbnail picture, in bytes.
+pub const MAX_THUMBNAIL: usize = 48 * 1024;
+/// Longest encoded body (text, or a thumbnail and a caption, plus room for the rest).
+pub const MAX_BODY: usize = MAX_TEXT + MAX_THUMBNAIL + 4096;
+/// Longest reaction (one emoji, possibly several code points).
+pub const MAX_EMOJI: usize = 32;
+/// Longest group name, in bytes.
+pub const MAX_GROUP_NAME: usize = 100;
+/// Members of a group.
+pub const MAX_MEMBERS: usize = 256;
+/// Longest ticket in an attachment.
+pub const MAX_TICKET: usize = 2048;
+/// Group descriptions in one [`Wire::Groups`].
+pub const MAX_GROUPS: usize = 1000;
 /// Messages per [`Wire::Messages`] frame.
 pub const MAX_BATCH: usize = 500;
 /// Conversations in one [`Wire::Hello`].
@@ -51,6 +65,15 @@ impl ConversationId {
             (b, a)
         };
         let hash = blake3::hash(&[DIRECT_DOMAIN, lo.as_bytes(), hi.as_bytes()].concat());
+        let mut id = [0; 16];
+        id.copy_from_slice(&hash.as_bytes()[..16]);
+        Self(id)
+    }
+
+    /// A group's id: made from its owner and a random number, so only the owner can describe
+    /// it (see [`GroupInfo`]).
+    pub fn group(owner: &PublicKey, nonce: &[u8; 16]) -> Self {
+        let hash = blake3::hash(&[GROUP_ID_DOMAIN, owner.as_bytes(), nonce].concat());
         let mut id = [0; 16];
         id.copy_from_slice(&hash.as_bytes()[..16]);
         Self(id)
@@ -97,13 +120,64 @@ impl Domain for ChatMessage {
     const DOMAIN: &'static [u8] = MESSAGE_DOMAIN;
 }
 
-/// What a message says.
+/// What a message says. New kinds go at the end: older apps keep and pass on what they can't
+/// read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Body {
     Text {
         text: String,
         reply_to: Option<MessageRef>,
     },
+    /// A file or folder, fetched device to device with the ticket.
+    Attachment(Attachment),
+    /// An emoji on a message; an empty one takes the author's reaction back.
+    Reaction { to: MessageRef, emoji: String },
+    /// New text for one of the author's own messages.
+    Edit { of: MessageRef, text: String },
+    /// Deletes one of the author's own messages for everyone.
+    Delete { of: MessageRef },
+    /// A change to a group, shown as a line in the chat. Who's in the group comes from the
+    /// owner's [`GroupInfo`], never from these.
+    Group(GroupEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
+    pub size: u64,
+    /// For a folder: how many files it has.
+    pub files: Option<u32>,
+    /// A [`crate::Ticket`] to fetch it from the author (or, in groups, from other members).
+    pub ticket: String,
+    /// A small JPEG for pictures.
+    pub thumbnail: Option<Thumbnail>,
+    pub caption: Option<String>,
+    pub reply_to: Option<MessageRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thumbnail {
+    pub width: u16,
+    pub height: u16,
+    pub jpeg: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupEvent {
+    Created {
+        name: String,
+    },
+    Renamed {
+        name: String,
+    },
+    Added {
+        members: Vec<PublicKey>,
+    },
+    Removed {
+        member: PublicKey,
+    },
+    /// The author left.
+    Left,
 }
 
 /// Points at a message: its author and number.
@@ -115,13 +189,53 @@ pub struct MessageRef {
 
 impl Body {
     pub fn validate(&self) -> Result<()> {
+        let text_ok = |text: &str| -> Result<()> {
+            ensure!(!text.trim().is_empty(), "empty message");
+            ensure!(text.len() <= MAX_TEXT, "message too long");
+            Ok(())
+        };
         match self {
-            Body::Text { text, .. } => {
-                ensure!(!text.trim().is_empty(), "empty message");
-                ensure!(text.len() <= MAX_TEXT, "message too long");
+            Body::Text { text, .. } | Body::Edit { text, .. } => text_ok(text)?,
+            Body::Attachment(a) => {
+                crate::validate_file_name(&a.name)?;
+                ensure!(a.ticket.len() <= MAX_TICKET, "ticket too long");
+                a.ticket.parse::<crate::Ticket>()?;
+                if let Some(t) = &a.thumbnail {
+                    ensure!(t.jpeg.len() <= MAX_THUMBNAIL, "thumbnail too large");
+                    ensure!(
+                        (1..=1024).contains(&t.width) && (1..=1024).contains(&t.height),
+                        "odd thumbnail size"
+                    );
+                }
+                if let Some(c) = &a.caption {
+                    ensure!(c.len() <= MAX_TEXT, "caption too long");
+                }
             }
+            Body::Reaction { emoji, .. } => {
+                ensure!(emoji.len() <= MAX_EMOJI, "reaction too long");
+                ensure!(!emoji.chars().any(char::is_control), "odd reaction");
+            }
+            Body::Delete { .. } => {}
+            Body::Group(e) => match e {
+                GroupEvent::Created { name } | GroupEvent::Renamed { name } => {
+                    validate_group_name(name)?
+                }
+                GroupEvent::Added { members } => {
+                    ensure!(members.len() <= MAX_MEMBERS, "too many members")
+                }
+                GroupEvent::Removed { .. } | GroupEvent::Left => {}
+            },
         }
         Ok(())
+    }
+
+    /// The message this one answers, if any.
+    pub fn reply_to(&self) -> Option<MessageRef> {
+        match self {
+            Body::Text { reply_to, .. } => *reply_to,
+            Body::Attachment(a) => a.reply_to,
+            _ => None,
+        }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -166,6 +280,86 @@ impl Signed<ChatMessage> {
     }
 }
 
+pub fn validate_group_name(name: &str) -> Result<()> {
+    ensure!(!name.trim().is_empty(), "a group needs a name");
+    ensure!(name.len() <= MAX_GROUP_NAME, "group name too long");
+    ensure!(!name.chars().any(char::is_control), "odd group name");
+    Ok(())
+}
+
+/// Who's in a group, as its owner says. Signed by the owner; a higher version replaces a
+/// lower one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInfo {
+    pub conversation: ConversationId,
+    /// With the owner, makes the conversation id (see [`ConversationId::group`]).
+    pub nonce: [u8; 16],
+    pub owner: PublicKey,
+    pub version: u64,
+    pub name: String,
+    /// Each with the name its device shows to contacts (never a contact-book name).
+    pub members: Vec<Member>,
+    /// Former members, so they learn they were removed.
+    pub removed: Vec<PublicKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub key: PublicKey,
+    pub name: String,
+}
+
+impl Domain for GroupInfo {
+    const DOMAIN: &'static [u8] = GROUP_DOMAIN;
+}
+
+impl GroupInfo {
+    pub fn is_member(&self, key: &PublicKey) -> bool {
+        self.members.iter().any(|m| m.key == *key)
+    }
+
+    pub fn member_name(&self, key: &PublicKey) -> Option<&str> {
+        self.members
+            .iter()
+            .find(|m| m.key == *key)
+            .map(|m| m.name.as_str())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            ConversationId::group(&self.owner, &self.nonce) == self.conversation,
+            "group id doesn't match its owner"
+        );
+        validate_group_name(&self.name)?;
+        ensure!(self.members.len() <= MAX_MEMBERS, "too many members");
+        ensure!(self.removed.len() <= MAX_MEMBERS, "too many former members");
+        let mut seen = std::collections::HashSet::new();
+        for m in &self.members {
+            ensure!(seen.insert(m.key), "a member twice");
+            ensure!(
+                m.name.len() <= crate::api::MAX_DEVICE_NAME,
+                "member name too long"
+            );
+            ensure!(!m.name.chars().any(char::is_control), "odd member name");
+        }
+        ensure!(
+            !self.removed.iter().any(|k| seen.contains(k)),
+            "removed and still a member"
+        );
+        Ok(())
+    }
+}
+
+impl Signed<GroupInfo> {
+    /// Checks the signature, that the owner signed it, and that it's well formed.
+    pub fn open_group(&self) -> Result<GroupInfo> {
+        let g = self.open()?;
+        ensure!(self.signer() == g.owner, "not signed by the group's owner");
+        g.validate()?;
+        Ok(g)
+    }
+}
+
 /// Per author, the highest message number held with none missing before it.
 pub type Vector = Vec<(PublicKey, u64)>;
 
@@ -191,6 +385,10 @@ pub enum Wire {
         conversation: ConversationId,
         read: Vector,
     },
+    /// Group descriptions, sent before the hello and whenever one changes.
+    Groups { items: Vec<Signed<GroupInfo>> },
+    /// The sender is typing in this conversation (sent every few seconds while it lasts).
+    Typing { conversation: ConversationId },
 }
 
 impl Wire {
@@ -214,6 +412,8 @@ impl Wire {
                 ensure!(items.len() <= MAX_BATCH, "too many messages");
             }
             Wire::Ack { have: v, .. } | Wire::Read { read: v, .. } => vector(v)?,
+            Wire::Groups { items } => ensure!(items.len() <= MAX_GROUPS, "too many groups"),
+            Wire::Typing { .. } => {}
         }
         Ok(())
     }
@@ -325,6 +525,107 @@ mod tests {
         let signed = Signed::sign(&m, &a).unwrap();
         let opened = signed.open_message(|_| true).unwrap();
         assert!(opened.body().is_err());
+    }
+
+    #[test]
+    fn only_the_owner_describes_a_group() {
+        let (owner, other) = (SecretKey::generate(), SecretKey::generate());
+        let nonce = [7; 16];
+        let info = GroupInfo {
+            conversation: ConversationId::group(&owner.public(), &nonce),
+            nonce,
+            owner: owner.public(),
+            version: 1,
+            name: "Family".into(),
+            members: vec![
+                Member {
+                    key: owner.public(),
+                    name: "Ann".into(),
+                },
+                Member {
+                    key: other.public(),
+                    name: "Bo".into(),
+                },
+            ],
+            removed: vec![],
+        };
+        let ok = Signed::sign(&info, &owner).unwrap().open_group().unwrap();
+        assert!(ok.is_member(&other.public()));
+        // Signed by a member who isn't the owner.
+        assert!(Signed::sign(&info, &other).unwrap().open_group().is_err());
+        // Someone claiming ownership of another's group.
+        let mut stolen = info.clone();
+        stolen.owner = other.public();
+        assert!(Signed::sign(&stolen, &other).unwrap().open_group().is_err());
+        // A member twice; removed but still there; no name.
+        let mut twice = info.clone();
+        twice.members.push(twice.members[0].clone());
+        assert!(Signed::sign(&twice, &owner).unwrap().open_group().is_err());
+        let mut both = info.clone();
+        both.removed.push(other.public());
+        assert!(Signed::sign(&both, &owner).unwrap().open_group().is_err());
+        let mut unnamed = info;
+        unnamed.name = " ".into();
+        assert!(
+            Signed::sign(&unnamed, &owner)
+                .unwrap()
+                .open_group()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn other_kinds_of_body_are_checked() {
+        let k = SecretKey::generate().public();
+        let to = MessageRef { author: k, seq: 1 };
+        let ok = |b: Body| b.encode().is_ok();
+        assert!(ok(Body::Reaction {
+            to,
+            emoji: "👍".into()
+        }));
+        assert!(ok(Body::Reaction {
+            to,
+            emoji: String::new()
+        }));
+        assert!(!ok(Body::Reaction {
+            to,
+            emoji: "x".repeat(MAX_EMOJI + 1)
+        }));
+        assert!(!ok(Body::Edit {
+            of: to,
+            text: "".into()
+        }));
+        assert!(ok(Body::Delete { of: to }));
+        let ticket = crate::Ticket {
+            provider: iroh_base::EndpointAddr::new(k),
+            share: crate::ShareId([1; 32]),
+        }
+        .to_string();
+        let file = |name: &str, ticket: &str, jpeg: usize| {
+            Body::Attachment(Attachment {
+                name: name.into(),
+                size: 10,
+                files: None,
+                ticket: ticket.into(),
+                thumbnail: Some(Thumbnail {
+                    width: 10,
+                    height: 10,
+                    jpeg: vec![0; jpeg],
+                }),
+                caption: None,
+                reply_to: None,
+            })
+        };
+        assert!(ok(file("photo.jpg", &ticket, 100)));
+        assert!(!ok(file("../photo.jpg", &ticket, 100)));
+        assert!(!ok(file("photo.jpg", "not a ticket", 100)));
+        assert!(!ok(file("photo.jpg", &ticket, MAX_THUMBNAIL + 1)));
+        // The largest allowed attachment fits in a message.
+        let mut big = file("photo.jpg", &ticket, MAX_THUMBNAIL);
+        if let Body::Attachment(a) = &mut big {
+            a.caption = Some("x".repeat(MAX_TEXT));
+        }
+        assert!(big.encode().unwrap().len() <= MAX_BODY);
     }
 
     #[test]

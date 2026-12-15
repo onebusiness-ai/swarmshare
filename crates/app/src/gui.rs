@@ -31,7 +31,7 @@ use swarmshare_proto::{
 
 use self::tray::Wake;
 use crate::{
-    book,
+    book, chat,
     engine::{self, Command, Handle, Snapshot, Status, TransferState},
     get::{self, Phase},
     update,
@@ -468,8 +468,14 @@ impl eframe::App for App {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.add_files(dropped);
-            self.page = Page::Send;
+            // On an open chat, files go into it; anywhere else, to the Send page.
+            match self.drop_target() {
+                Some(id) => self.attach(id, dropped),
+                None => {
+                    self.add_files(dropped);
+                    self.page = Page::Send;
+                }
+            }
         }
         let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
 
@@ -1355,6 +1361,16 @@ impl App {
                     .color(MUTED),
                 };
                 ui.horizontal(|ui| {
+                    if t.state == TransferState::Running && p.sources > 0 {
+                        chats::route_badge(
+                            ui,
+                            if p.relayed > 0 {
+                                crate::net::Route::Relay
+                            } else {
+                                crate::net::Route::Direct
+                            },
+                        );
+                    }
                     ui.add(egui::Label::new(status.small()).truncate());
                 });
                 ui.horizontal(|ui| match &t.state {
@@ -1837,7 +1853,7 @@ impl App {
             self.open_chat(peer);
             if let Some(id) = self.chats.open {
                 for t in texts.split('|') {
-                    let _ = self.engine.chats.send_text(id, t);
+                    let _ = self.engine.chats.send_text(id, t, None);
                 }
             }
         }
@@ -1858,7 +1874,7 @@ impl App {
             return;
         };
         // One notification per chat, with the newest message.
-        let mut per_chat: Vec<(ConversationId, PublicKey, usize, String)> = Vec::new();
+        let mut per_chat: Vec<(ConversationId, chat::Incoming, usize)> = Vec::new();
         for m in incoming {
             let watching =
                 !away && self.page == Page::Chats && self.chats.open == Some(m.conversation);
@@ -1868,19 +1884,25 @@ impl App {
             match per_chat.iter_mut().find(|c| c.0 == m.conversation) {
                 Some(c) => {
                     c.2 += 1;
-                    c.3 = m.text;
+                    c.1 = m;
                 }
-                None => per_chat.push((m.conversation, m.from, 1, m.text)),
+                None => per_chat.push((m.conversation, m, 1)),
             }
         }
-        for (id, from, count, text) in per_chat {
-            let name = chats::peer_name(snap, &from);
-            let body = if count > 1 {
-                format!("{text}\n({count} new messages)")
+        for (id, m, count) in per_chat {
+            let from = if snap.contacts.iter().any(|c| c.endpoint_id == Some(m.from)) {
+                chats::peer_name(snap, &m.from)
             } else {
-                text
+                m.from_name.clone().unwrap_or_else(|| "Someone".into())
             };
-            n.show(name, body, Wake::Chat(id));
+            let (title, mut body) = match &m.group {
+                Some(g) => (g.clone(), format!("{from}: {}", m.text)),
+                None => (from, m.text.clone()),
+            };
+            if count > 1 {
+                body.push_str(&format!("\n({count} new messages)"));
+            }
+            n.show(title, body, Wake::Chat(id));
         }
     }
 
@@ -2034,6 +2056,72 @@ impl App {
             ui.label(
                 RichText::new(
                     "Contacts who download the same file can get parts of it from you too, while SwarmShare is running. Only your mutual contacts can ask, and only for files they were sent themselves.",
+                )
+                .small()
+                .color(MUTED),
+            );
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Chats").strong());
+            ui.horizontal(|ui| {
+                ui.label("Download files posted in chats by themselves up to");
+                let options: [(u64, &str); 6] = [
+                    (0, "never"),
+                    (5, "5 MB"),
+                    (25, "25 MB"),
+                    (100, "100 MB"),
+                    (500, "500 MB"),
+                    (4096, "4 GB"),
+                ];
+                let current = options
+                    .iter()
+                    .find(|o| o.0 == snap.chat_auto_mb)
+                    .map_or_else(|| format!("{} MB", snap.chat_auto_mb), |o| o.1.to_owned());
+                egui::ComboBox::from_id_salt("chat-auto")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (mb, label) in options {
+                            if ui
+                                .selectable_label(snap.chat_auto_mb == mb, label)
+                                .clicked()
+                            {
+                                self.engine.send(Command::SetChatAutoDownload(mb));
+                            }
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+            let mut receipts = snap.read_receipts;
+            if ui.checkbox(&mut receipts, "Read receipts").changed() {
+                self.engine.send(Command::SetReadReceipts(receipts));
+            }
+            ui.label(
+                RichText::new(
+                    "When off, contacts don't see when you've read their messages, and you don't see when they've read yours.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            let mut show = snap.show_online;
+            if ui
+                .checkbox(&mut show, "Show contacts when I'm online")
+                .changed()
+            {
+                self.engine.send(Command::SetShowOnline(show));
+            }
+            ui.label(
+                RichText::new(
+                    "When off, contacts don't see whether you're online or when you were last seen, and you don't see theirs.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Messages and files go straight between devices; no server keeps them. When two networks don't allow a direct connection, the encrypted data passes through the relay, which can't read it and keeps nothing. A green P2P or red Relay badge shows which is in use.",
                 )
                 .small()
                 .color(MUTED),

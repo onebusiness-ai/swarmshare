@@ -155,6 +155,13 @@ pub struct RegisterRequest {
     pub token: Option<String>,
 }
 
+/// `POST /presence`: whether contacts may see when this device is online. A device that hides
+/// its own presence doesn't see its contacts' either. Coordinators before 1.0 don't have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceRequest {
+    pub visible: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub device_id: String,

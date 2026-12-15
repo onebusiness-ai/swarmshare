@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use iroh::PublicKey;
 use serde::{Deserialize, Serialize};
 use swarmshare_proto::{
-    chat::{ChatMessage, ConversationId, MAX_BODY, MessageRef, Vector},
+    chat::{Body, ChatMessage, ConversationId, GroupInfo, MAX_BODY, MessageRef, Vector},
     sync::Signed,
 };
 use tracing::warn;
@@ -29,6 +29,8 @@ const MAX_LOG_FRAME: usize = MAX_BODY + 1024;
 pub enum Kind {
     /// The conversation with one contact.
     Direct(PublicKey),
+    /// A group; who's in it comes from the owner's description ([`Conversation::group`]).
+    Group,
 }
 
 /// A message as this device keeps it.
@@ -36,6 +38,23 @@ pub enum Kind {
 pub struct Stored {
     pub signed: Signed<ChatMessage>,
     pub msg: ChatMessage,
+    /// None: a kind this version can't read.
+    pub body: Option<Body>,
+}
+
+impl Stored {
+    fn new(signed: Signed<ChatMessage>, msg: ChatMessage) -> Self {
+        let body = msg.body().ok();
+        Self { signed, msg, body }
+    }
+
+    /// Something to show as a message of its own (not a reaction, edit or delete).
+    pub fn shown(&self) -> bool {
+        !matches!(
+            self.body,
+            Some(Body::Reaction { .. } | Body::Edit { .. } | Body::Delete { .. })
+        )
+    }
 }
 
 /// Receipts and read markers: per device, per author, the highest message number.
@@ -51,6 +70,13 @@ struct Meta {
     cleared: HashMap<PublicKey, u64>,
     /// Deleted, and nothing new since.
     hidden: bool,
+    /// For a group: the owner's newest description, as signed.
+    group: Option<Signed<GroupInfo>>,
+    /// This device left the group, or was removed.
+    left: bool,
+    muted: bool,
+    pinned: bool,
+    archived: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,7 +178,7 @@ impl Conversation {
             };
             let Ok(msg) = signed.trusted() else { break };
             at += 4 + len;
-            c.remember(Stored { signed, msg });
+            c.remember(Stored::new(signed, msg));
         }
         if at < bytes.len() {
             // Cut off by a crash: keep what's whole.
@@ -203,8 +229,20 @@ impl Conversation {
             .context("opening chat log")?;
         f.write_all(&frame)?;
         f.sync_data()?;
-        self.remember(Stored { signed, msg });
-        self.unhide()?;
+        let shown = {
+            let s = Stored::new(signed, msg);
+            let shown = s.shown();
+            self.remember(s);
+            shown
+        };
+        if shown {
+            self.unhide()?;
+            if self.meta.archived && !self.meta.muted {
+                // Like a phone: a new message brings an archived chat back.
+                self.meta.archived = false;
+                self.save_meta()?;
+            }
+        }
         Ok(true)
     }
 
@@ -320,9 +358,78 @@ impl Conversation {
             .iter()
             .filter(|s| {
                 s.msg.author != *me
+                    && s.shown()
                     && s.msg.seq > self.meta.my_read.get(&s.msg.author).copied().unwrap_or(0)
             })
             .count()
+    }
+
+    /// The group's description, checked when it arrived.
+    pub fn group(&self) -> Option<GroupInfo> {
+        self.meta.group.as_ref().and_then(|g| g.trusted().ok())
+    }
+
+    pub fn group_signed(&self) -> Option<&Signed<GroupInfo>> {
+        self.meta.group.as_ref()
+    }
+
+    /// Keeps a newer description of the group. True if it was newer.
+    pub fn set_group(&mut self, signed: Signed<GroupInfo>, info: &GroupInfo) -> Result<bool> {
+        if self.group().is_some_and(|g| g.version >= info.version) {
+            return Ok(false);
+        }
+        self.meta.group = Some(signed);
+        self.save_meta()?;
+        Ok(true)
+    }
+
+    /// Who may write here now.
+    pub fn may_write(&self, author: &PublicKey) -> bool {
+        match self.kind {
+            Kind::Direct(peer) => *author == peer || self.me_in_direct(author),
+            Kind::Group => self.group().is_some_and(|g| g.is_member(author)),
+        }
+    }
+
+    /// In a direct chat, the other author is this device: its id is the one that isn't the peer.
+    fn me_in_direct(&self, author: &PublicKey) -> bool {
+        match self.kind {
+            Kind::Direct(peer) => {
+                swarmshare_proto::chat::ConversationId::direct(author, &peer) == self.id
+            }
+            Kind::Group => false,
+        }
+    }
+
+    pub fn left(&self) -> bool {
+        self.meta.left
+    }
+
+    pub fn set_left(&mut self, left: bool) -> Result<()> {
+        if self.meta.left != left {
+            self.meta.left = left;
+            self.save_meta()?;
+        }
+        Ok(())
+    }
+
+    pub fn muted(&self) -> bool {
+        self.meta.muted
+    }
+
+    pub fn pinned(&self) -> bool {
+        self.meta.pinned
+    }
+
+    pub fn archived(&self) -> bool {
+        self.meta.archived
+    }
+
+    pub fn set_flags(&mut self, muted: bool, pinned: bool, archived: bool) -> Result<()> {
+        self.meta.muted = muted;
+        self.meta.pinned = pinned;
+        self.meta.archived = archived;
+        self.save_meta()
     }
 
     /// Deletes the messages from this device. The chat stays known, so the contact's copy
