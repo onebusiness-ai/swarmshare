@@ -522,7 +522,7 @@ impl Folders {
 
     /// Joins a folder someone shared, keeping it in `root`. Files already in `root` stay, and
     /// an editor's are shared with the others. One with the same name as a shared file but
-    /// other content is kept as a conflict copy or in `.swarmshare-versions`.
+    /// other content is a conflict: both versions are kept, one as a conflict copy.
     pub fn accept(&self, folder: FolderId, root: PathBuf) -> Result<()> {
         let mut st = self.lock();
         let root = Self::check_root(&st, &root, None)?;
@@ -1880,9 +1880,8 @@ mod tests {
             .create(a.files.path().join("Shared"), vec![(b.id, true)])
             .unwrap();
         join(&b, &[&a], id).await;
-        // Nothing is lost: both settle on the same hello.txt files, and each side's own
-        // version is kept, as a shared conflict copy or in its .swarmshare-versions. B's other
-        // file reaches A.
+        // Both versions end up on both devices: one as hello.txt, the other as a shared
+        // conflict copy. B's other file reaches A.
         let files = |root: &Path| {
             let mut v: Vec<String> = fs::read_dir(root)
                 .into_iter()
@@ -1895,18 +1894,10 @@ mod tests {
             v
         };
         let shared = |d: &Device| files(&d.files.path().join("Shared"));
-        let kept = |d: &Device, text: &str| {
-            let root = d.files.path().join("Shared");
-            files(&root)
-                .into_iter()
-                .chain(files(&root.join(swarmshare_proto::sync::VERSIONS_DIR)))
-                .any(|t| t == text)
-        };
+        let both = ["b's own", "from a"];
         until("both in step", &[&a, &b], || {
-            !shared(&a).is_empty()
-                && shared(&a) == shared(&b)
-                && kept(&a, "from a")
-                && kept(&b, "b's own")
+            shared(&a) == both
+                && shared(&b) == both
                 && read(&a, "notes.txt").as_deref() == Some("only b")
         })
         .await;

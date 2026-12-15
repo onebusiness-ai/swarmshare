@@ -361,9 +361,18 @@ impl Folder {
                     }
                     return Ok(self.need(signed, remote, from, None));
                 }
-                // A real conflict, decided by an editor: one version that covers both, with
-                // the winner's content. The losing file on this device is kept beside it.
-                let winner = if remote_wins { &remote } else { &local };
+                // A real conflict. Every device picks the same winner. Where this device's
+                // version wins, nothing changes here: the other side, seeing this record,
+                // keeps its own file as a conflict copy, which it then shares. (Answering with
+                // a merged record instead would hide the conflict from the other side: it
+                // would see a plain newer version and only keep its file in
+                // .swarmshare-versions.)
+                if !remote_wins {
+                    return Ok(Outcome::Ignored);
+                }
+                // This device's version loses: one version that covers both, with the
+                // winner's content, and the losing file on this device kept beside it.
+                let winner = &remote;
                 let mut version = local.version.merge(&remote.version);
                 version.bump(short_id(&key.public()));
                 let merged = FileRecord {
@@ -599,25 +608,28 @@ mod tests {
             "{keep}"
         );
         assert_eq!(a.needed["doc.txt"].record.kind, file(3));
-        // The owner wins and keeps its content, with a version covering both.
+        // The owner wins: nothing changes there, so `a` sees the conflict itself, whichever
+        // record arrives first.
         assert_eq!(
             owner
                 .receive(&n.owner, n.a.public(), from_a.clone())
                 .unwrap(),
-            Outcome::Recorded
+            Outcome::Ignored
         );
         assert_eq!(owner.records["doc.txt"].record.kind, file(3));
+        assert_eq!(last(&owner, "doc.txt"), from_owner);
         settle(&mut a);
-        // Both merged versions carry the same content; whichever arrives is accepted or
-        // settled without fetching anything.
-        let (ma, mo) = (last(&a, "doc.txt"), last(&owner, "doc.txt"));
-        assert_ne!(
+        // `a`'s merged version covers both, with the owner's content: the owner takes it
+        // without fetching anything, and the owner's record is old news to `a`.
+        let ma = last(&a, "doc.txt");
+        assert_eq!(
             owner.receive(&n.owner, n.a.public(), ma).unwrap(),
-            Outcome::Needed
+            Outcome::Recorded
         );
-        assert_ne!(
-            a.receive(&n.a, n.owner.public(), mo).unwrap(),
-            Outcome::Needed
+        assert_eq!(
+            a.receive(&n.a, n.owner.public(), from_owner.clone())
+                .unwrap(),
+            Outcome::Ignored
         );
         // The reader, seeing both edits, takes the same winner without signing anything.
         reader.receive(&n.reader, n.a.public(), from_a).unwrap();
