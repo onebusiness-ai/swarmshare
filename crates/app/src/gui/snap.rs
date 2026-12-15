@@ -126,20 +126,25 @@ impl App {
             .backdrop_color(Color32::from_black_alpha(200))
             .frame(
                 Frame::new()
-                    .fill(BG2)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .fill(pal::bg2())
+                    .stroke(Stroke::new(1.0, pal::line()))
                     .corner_radius(14)
                     .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new("Snapshot").size(20.0).strong().color(TEXT));
+                ui.label(
+                    RichText::new("Snapshot")
+                        .size(20.0)
+                        .strong()
+                        .color(pal::text()),
+                );
                 ui.label(
                     RichText::new(
                         "Drag the frame to move it, its edges or corners to resize it, or drag \
                          anywhere else to draw a new one. Only the part inside is sent.",
                     )
                     .small()
-                    .color(MUTED),
+                    .color(pal::muted()),
                 );
                 ui.add_space(8.0);
                 let max =
@@ -151,7 +156,11 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let (w, h) = (crop.sel.width().round(), crop.sel.height().round());
-                    ui.label(RichText::new(format!("{w} × {h}")).small().color(MUTED));
+                    ui.label(
+                        RichText::new(format!("{w} × {h}"))
+                            .small()
+                            .color(pal::muted()),
+                    );
                     if secondary(ui, "Whole screen") {
                         crop.sel = Rect::from_min_size(Pos2::ZERO, full);
                     }
@@ -162,7 +171,7 @@ impl App {
                         .desired_width(ui.available_width()),
                 );
                 if let Some(e) = &crop.error {
-                    ui.label(RichText::new(e).small().color(ERR));
+                    ui.label(RichText::new(e).small().color(pal::err()));
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -324,7 +333,12 @@ impl Crop {
         ] {
             p.rect_filled(r, 0, shade);
         }
-        p.rect_stroke(sel, 0, Stroke::new(2.0, CYAN), egui::StrokeKind::Outside);
+        p.rect_stroke(
+            sel,
+            0,
+            Stroke::new(2.0, pal::cyan()),
+            egui::StrokeKind::Outside,
+        );
         for c in [
             sel.left_top(),
             sel.center_top(),
@@ -335,7 +349,7 @@ impl Crop {
             sel.center_bottom(),
             sel.right_bottom(),
         ] {
-            p.rect_filled(Rect::from_center_size(c, vec2(9.0, 9.0)), 2, CYAN);
+            p.rect_filled(Rect::from_center_size(c, vec2(9.0, 9.0)), 2, pal::cyan());
         }
     }
 }

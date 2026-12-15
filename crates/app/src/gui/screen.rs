@@ -34,7 +34,7 @@ fn banner(ui: &mut Ui, color: Color32, title: &str, text: &str, buttons: impl Fn
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(title).strong());
-                    ui.label(RichText::new(text).small().color(MUTED));
+                    ui.label(RichText::new(text).small().color(pal::muted()));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), buttons);
             });
@@ -68,7 +68,7 @@ impl App {
             View::Inviting(peer) => {
                 let title = format!("Waiting for {} to accept", who(snap, &peer));
                 let text = "They'll see your whole screen once they do.";
-                banner(ui, CYAN, &title, text, |ui| {
+                banner(ui, pal::cyan(), &title, text, |ui| {
                     if secondary(ui, "Cancel") {
                         screen.act(Action::Stop);
                     }
@@ -76,18 +76,24 @@ impl App {
             }
             View::Invited(peer) => {
                 let title = format!("{} wants to show you their screen", who(snap, &peer));
-                banner(ui, CYAN, &title, "It opens in its own window.", |ui| {
-                    if primary(ui, "Watch", true) {
-                        screen.act(Action::Answer(true));
-                    }
-                    if secondary(ui, "Decline") {
-                        screen.act(Action::Answer(false));
-                    }
-                });
+                banner(
+                    ui,
+                    pal::cyan(),
+                    &title,
+                    "It opens in its own window.",
+                    |ui| {
+                        if primary(ui, "Watch", true) {
+                            screen.act(Action::Answer(true));
+                        }
+                        if secondary(ui, "Decline") {
+                            screen.act(Action::Answer(false));
+                        }
+                    },
+                );
             }
             View::Sharing { peer, .. } => {
                 let title = format!("{} can see your screen", who(snap, &peer));
-                banner(ui, WARN, &title, "Until you stop sharing.", |ui| {
+                banner(ui, pal::warn(), &title, "Until you stop sharing.", |ui| {
                     if danger(ui, "Stop sharing") {
                         screen.act(Action::Stop);
                     }
@@ -147,9 +153,12 @@ impl App {
         let id = egui::ViewportId::from_hash_of("sharing-bar");
         ctx.show_viewport_immediate(id, builder, |ui, _| {
             let (title, color) = match control {
-                ControlState::Requested => (format!("{name} wants to control this computer"), WARN),
-                ControlState::Granted => (format!("{name} controls this computer"), ERR),
-                ControlState::None => (format!("{name} can see your screen"), OK),
+                ControlState::Requested => (
+                    format!("{name} wants to control this computer"),
+                    pal::warn(),
+                ),
+                ControlState::Granted => (format!("{name} controls this computer"), pal::err()),
+                ControlState::None => (format!("{name} can see your screen"), pal::ok()),
             };
             let detail = match control {
                 _ if paused => "Paused: no direct connection right now",
@@ -160,7 +169,7 @@ impl App {
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
-                        .fill(BG2)
+                        .fill(pal::bg2())
                         .inner_margin(Margin::symmetric(16, 12)),
                 )
                 .show(ui, |ui| {
@@ -189,7 +198,7 @@ impl App {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 let title = RichText::new(title).strong();
                                 ui.add(egui::Label::new(title).truncate());
-                                ui.label(RichText::new(detail).small().color(MUTED));
+                                ui.label(RichText::new(detail).small().color(pal::muted()));
                             });
                         });
                     });
@@ -212,7 +221,7 @@ impl App {
             egui::Panel::top("screen-tools")
                 .frame(
                     Frame::new()
-                        .fill(BG2)
+                        .fill(pal::bg2())
                         .inner_margin(Margin::symmetric(14, 8)),
                 )
                 .show(ui, |ui| {
@@ -232,13 +241,15 @@ impl App {
                                     if secondary(ui, "Cancel") {
                                         screen.act(Action::WantControl(false));
                                     }
-                                    ui.label(RichText::new("Waiting for their OK…").color(MUTED));
+                                    ui.label(
+                                        RichText::new("Waiting for their OK…").color(pal::muted()),
+                                    );
                                 }
                                 ControlState::Granted => {
                                     if secondary(ui, "Give control back") {
                                         screen.act(Action::WantControl(false));
                                     }
-                                    ui.label(RichText::new("You have control").color(OK));
+                                    ui.label(RichText::new("You have control").color(pal::ok()));
                                 }
                             }
                         });
@@ -271,10 +282,10 @@ impl App {
                         (false, Some(_)) => return,
                     };
                     let font = FontId::proportional(20.0);
-                    let galley = ui.painter().layout_no_wrap(text.into(), font, TEXT);
+                    let galley = ui.painter().layout_no_wrap(text.into(), font, pal::text());
                     let at = Align2::CENTER_CENTER.anchor_size(area.center(), galley.size());
-                    ui.painter().rect_filled(at.expand(14.0), 10.0, BG2);
-                    ui.painter().galley(at.min, galley, TEXT);
+                    ui.painter().rect_filled(at.expand(14.0), 10.0, pal::bg2());
+                    ui.painter().galley(at.min, galley, pal::text());
                 });
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 screen.act(Action::Stop);

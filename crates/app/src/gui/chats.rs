@@ -16,7 +16,6 @@ use crate::{
 };
 
 /// This device's bubbles.
-const MINE: Color32 = Color32::from_rgb(0x12, 0x3a, 0x45);
 const LIST_WIDTH: f32 = 310.0;
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤", "😂", "😮", "😢", "🙏"];
 /// Typing signs go out at most this often.
@@ -130,9 +129,9 @@ fn avatar(ui: &mut Ui, name: &str, group: bool, online: bool, size: f32) {
         r.center(),
         size / 2.0,
         if group {
-            CYAN.gamma_multiply(0.18)
+            pal::cyan().gamma_multiply(0.18)
         } else {
-            SURFACE_HI
+            pal::surface_hi()
         },
     );
     ui.painter().text(
@@ -140,12 +139,12 @@ fn avatar(ui: &mut Ui, name: &str, group: bool, online: bool, size: f32) {
         Align2::CENTER_CENTER,
         initial,
         FontId::proportional(size * 0.45),
-        if group { CYAN } else { VIOLET },
+        if group { pal::cyan() } else { pal::violet() },
     );
     if online {
         let dot = r.right_bottom() - vec2(size * 0.14, size * 0.14);
-        ui.painter().circle_filled(dot, size * 0.17, BG2);
-        ui.painter().circle_filled(dot, size * 0.12, OK);
+        ui.painter().circle_filled(dot, size * 0.17, pal::bg2());
+        ui.painter().circle_filled(dot, size * 0.12, pal::ok());
     }
 }
 
@@ -153,9 +152,9 @@ fn avatar(ui: &mut Ui, name: &str, group: bool, online: bool, size: f32) {
 /// the relay server (which only forwards encrypted packets and keeps nothing).
 pub fn route_badge(ui: &mut Ui, route: Route) {
     let (color, text, tip) = match route {
-        Route::Direct => (OK, "P2P", "Connected directly, device to device."),
+        Route::Direct => (pal::ok(), "P2P", "Connected directly, device to device."),
         Route::Relay => (
-            ERR,
+            pal::err(),
             "Relay",
             "Your networks don't allow a direct connection right now, so the encrypted data \
              passes through the relay server. It can't read it and keeps nothing. SwarmShare \
@@ -209,13 +208,17 @@ fn tick(ui: &mut Ui, t: Tick) {
     match t {
         Tick::Waiting => {
             let c = r.center();
-            let s = Stroke::new(1.2, FAINT);
+            let s = Stroke::new(1.2, pal::faint());
             p.circle_stroke(c, 4.5, s);
             p.line_segment([c, c + vec2(0.0, -3.0)], s);
             p.line_segment([c, c + vec2(2.2, 0.0)], s);
         }
         Tick::Delivered | Tick::Read => {
-            let color = if t == Tick::Read { CYAN } else { FAINT };
+            let color = if t == Tick::Read {
+                pal::cyan()
+            } else {
+                pal::faint()
+            };
             let s = Stroke::new(1.5, color);
             for dx in [0.0, 5.0] {
                 let o = r.left_center() + vec2(1.0 + dx, 0.0);
@@ -234,14 +237,14 @@ fn tick(ui: &mut Ui, t: Tick) {
 /// "Today", "Yesterday", ... in a small pill across the middle.
 fn day_label(ui: &mut Ui, text: &str) {
     ui.add_space(6.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), MUTED);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), pal::muted());
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let pill = egui::Rect::from_center_size(row.center(), galley.size() + vec2(20.0, 6.0));
-    ui.painter().rect_filled(pill, 8, SURFACE);
+    ui.painter().rect_filled(pill, 8, pal::surface());
     ui.painter()
-        .galley(pill.center() - galley.size() / 2.0, galley, MUTED);
+        .galley(pill.center() - galley.size() / 2.0, galley, pal::muted());
     ui.add_space(6.0);
 }
 
@@ -274,7 +277,7 @@ impl App {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(BG)
+                    .fill(pal::bg())
                     .inner_margin(Margin {
                         left: 0,
                         right: 16,
@@ -285,7 +288,7 @@ impl App {
             )
             .show(ui, |ui| self.chat_list(ui, snap, &conversations));
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG))
+            .frame(Frame::new().fill(pal::bg()))
             .show(ui, |ui| {
                 if let Some((name, picked)) = self.chats.new_group.take() {
                     self.new_group_form(ui, snap, name, picked);
@@ -315,7 +318,12 @@ impl App {
 
     fn chat_list(&mut self, ui: &mut Ui, snap: &Snapshot, conversations: &[ConversationView]) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Chats").size(26.0).strong().color(TEXT));
+            ui.label(
+                RichText::new("Chats")
+                    .size(26.0)
+                    .strong()
+                    .color(pal::text()),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary(ui, "New group") {
                     self.chats.new_group = Some((String::new(), BTreeSet::new()));
@@ -360,7 +368,7 @@ impl App {
                     };
                     if ui
                         .add(
-                            egui::Label::new(RichText::new(label).color(MUTED))
+                            egui::Label::new(RichText::new(label).color(pal::muted()))
                                 .sense(Sense::click()),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -377,7 +385,7 @@ impl App {
                 if shown.is_empty() {
                     ui.label(
                         RichText::new("No chats yet. Start one with New chat or New group.")
-                            .color(MUTED),
+                            .color(pal::muted()),
                     );
                 }
                 for c in shown {
@@ -425,10 +433,10 @@ impl App {
                 let clicked = self.list_row(ui, false, |ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&name).strong().color(TEXT));
-                            ui.label(RichText::new(when(m.sent_at)).small().color(FAINT));
+                            ui.label(RichText::new(&name).strong().color(pal::text()));
+                            ui.label(RichText::new(when(m.sent_at)).small().color(pal::faint()));
                         });
-                        ui.label(RichText::new(line).color(MUTED));
+                        ui.label(RichText::new(line).color(pal::muted()));
                     });
                 });
                 if clicked {
@@ -438,7 +446,7 @@ impl App {
             }
         }
         if !any {
-            ui.label(RichText::new("Nothing found.").color(MUTED));
+            ui.label(RichText::new("Nothing found.").color(pal::muted()));
         }
     }
 
@@ -449,7 +457,7 @@ impl App {
                 RichText::new(
                     "Add a contact first: you can chat once you've both added each other.",
                 )
-                .color(MUTED),
+                .color(pal::muted()),
             );
         }
         for c in mutual {
@@ -457,7 +465,7 @@ impl App {
             let name = snap.book.label(c).to_owned();
             let clicked = self.list_row(ui, false, |ui| {
                 avatar(ui, &name, false, crate::engine::online(c), 36.0);
-                ui.label(RichText::new(&name).strong().color(TEXT));
+                ui.label(RichText::new(&name).strong().color(pal::text()));
             });
             if clicked {
                 self.open_chat(peer);
@@ -484,7 +492,7 @@ impl App {
     fn list_row(&mut self, ui: &mut Ui, selected: bool, add: impl FnOnce(&mut Ui)) -> bool {
         let r = Frame::new()
             .fill(if selected {
-                SURFACE_HI
+                pal::surface_hi()
             } else {
                 Color32::TRANSPARENT
             })
@@ -497,8 +505,7 @@ impl App {
             .response;
         let r = ui.interact(r.rect, r.id.with("row"), Sense::click());
         if r.hovered() && !selected {
-            ui.painter()
-                .rect_filled(r.rect, 10, Color32::from_white_alpha(6));
+            ui.painter().rect_filled(r.rect, 10, pal::wash(6));
         }
         r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }
@@ -516,7 +523,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
                     if c.pinned {
-                        ui.label(RichText::new("📌").small().color(FAINT));
+                        ui.label(RichText::new("📌").small().color(pal::faint()));
                     }
                     let width = ui.available_width() - 70.0;
                     ui.allocate_ui_with_layout(
@@ -524,7 +531,7 @@ impl App {
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(&name).strong().color(TEXT))
+                                egui::Label::new(RichText::new(&name).strong().color(pal::text()))
                                     .truncate(),
                             );
                         },
@@ -532,9 +539,9 @@ impl App {
                     if let Some((_, at, _)) = &c.last {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let color = if c.unread > 0 && !c.muted {
-                                CYAN
+                                pal::cyan()
                             } else {
-                                FAINT
+                                pal::faint()
                             };
                             ui.label(RichText::new(when(*at)).small().color(color));
                         });
@@ -542,14 +549,14 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     let (text, color) = if !c.typing.is_empty() {
-                        ("typing…".to_owned(), OK)
+                        ("typing…".to_owned(), pal::ok())
                     } else {
                         let t = match &c.last {
                             Some((t, _, true)) => format!("You: {t}"),
                             Some((t, _, false)) => t.clone(),
                             None => "No messages yet".into(),
                         };
-                        (t, MUTED)
+                        (t, pal::muted())
                     };
                     let width = ui.available_width()
                         - if c.unread > 0 { 34.0 } else { 0.0 }
@@ -562,19 +569,19 @@ impl App {
                         },
                     );
                     if c.muted {
-                        ui.label(RichText::new("🔕").small().color(FAINT))
+                        ui.label(RichText::new("🔕").small().color(pal::faint()))
                             .on_hover_text("Muted");
                     }
                     if c.unread > 0 {
                         let (r, _) = ui.allocate_exact_size(vec2(24.0, 18.0), Sense::hover());
-                        let fill = if c.muted { FAINT } else { CYAN };
+                        let fill = if c.muted { pal::faint() } else { pal::cyan() };
                         ui.painter().rect_filled(r, 9, fill);
                         ui.painter().text(
                             r.center(),
                             Align2::CENTER_CENTER,
                             c.unread.min(99).to_string(),
                             FontId::proportional(11.5),
-                            ON_ACCENT,
+                            pal::on_accent(),
                         );
                     }
                 });
@@ -618,7 +625,7 @@ impl App {
                     "Members see each other's device names. Only you can add or remove members.",
                 )
                 .small()
-                .color(MUTED),
+                .color(pal::muted()),
             );
             ui.add_space(6.0);
             contact_checklist(ui, snap, &mut picked, &[]);
@@ -641,7 +648,7 @@ impl App {
                 }
             });
             if let Some(e) = &self.chats.error {
-                ui.label(RichText::new(e).color(ERR));
+                ui.label(RichText::new(e).color(pal::err()));
             }
         });
         if keep {
@@ -662,7 +669,7 @@ impl App {
                         self.chats.adding = None;
                         self.chats.rename = None;
                     }
-                    ui.label(RichText::new(&g.name).size(22.0).strong().color(TEXT));
+                    ui.label(RichText::new(&g.name).size(22.0).strong().color(pal::text()));
                 });
                 ui.add_space(10.0);
                 if owner && !c.left {
@@ -707,15 +714,15 @@ impl App {
                                 contact.is_some_and(crate::engine::online),
                                 30.0,
                             );
-                            ui.label(RichText::new(&name).color(TEXT));
+                            ui.label(RichText::new(&name).color(pal::text()));
                             if m.key == g.owner {
-                                ui.label(RichText::new("owner").small().color(CYAN));
+                                ui.label(RichText::new("owner").small().color(pal::cyan()));
                             }
                             if m.key != me && contact.is_none() {
                                 ui.label(
                                     RichText::new("not your contact: messages come through others")
                                         .small()
-                                        .color(FAINT),
+                                        .color(pal::faint()),
                                 );
                             }
                             if let Some(route) = self.engine.chats.route(&m.key) {
@@ -767,7 +774,7 @@ impl App {
                     }
                 });
                 if let Some(e) = &self.chats.error {
-                    ui.label(RichText::new(e).color(ERR));
+                    ui.label(RichText::new(e).color(pal::err()));
                 }
                 if !c.left {
                     card(ui, |ui| {
@@ -777,7 +784,7 @@ impl App {
                             } else {
                                 "You'll stop getting this group's messages."
                             };
-                            ui.label(RichText::new(text).color(MUTED));
+                            ui.label(RichText::new(text).color(pal::muted()));
                             let (mut leave, mut stay) = (false, false);
                             ui.horizontal(|ui| {
                                 leave = danger(ui, "Leave group");
@@ -811,8 +818,8 @@ impl App {
         let route = c.peer.and_then(|p| self.engine.chats.route(&p));
         // Header.
         Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(pal::surface())
+            .stroke(Stroke::new(1.0, pal::line()))
             .corner_radius(14)
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
@@ -825,7 +832,7 @@ impl App {
                     .max(80.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(room);
-                        ui.label(RichText::new(&name).strong().color(TEXT));
+                        ui.label(RichText::new(&name).strong().color(pal::text()));
                         ui.horizontal(|ui| {
                             if let Some(route) = route {
                                 route_badge(ui, route);
@@ -841,7 +848,7 @@ impl App {
                                 } else {
                                     "typing…".to_owned()
                                 };
-                                (who, OK)
+                                (who, pal::ok())
                             } else if let Some(g) = &c.group {
                                 let names: Vec<String> = g
                                     .members
@@ -859,17 +866,17 @@ impl App {
                                 } else {
                                     names.join(", ")
                                 };
-                                (text, FAINT)
+                                (text, pal::faint())
                             } else {
                                 match contact {
                                     None => (
                                         "Not a contact any more: messages can't be delivered"
                                             .to_owned(),
-                                        FAINT,
+                                        pal::faint(),
                                     ),
                                     Some(ct) => (
                                         super::presence(ct).unwrap_or_default(),
-                                        if online { OK } else { FAINT },
+                                        if online { pal::ok() } else { pal::faint() },
                                     ),
                                 }
                             };
@@ -896,7 +903,7 @@ impl App {
                     RichText::new(
                         "Delete this chat's messages from this device? Others keep theirs.",
                     )
-                    .color(MUTED),
+                    .color(pal::muted()),
                 );
                 delete = danger(ui, "Delete for good");
                 keep = secondary(ui, "Keep");
@@ -916,7 +923,11 @@ impl App {
         // Composer at the bottom, messages above it.
         egui::Panel::bottom("composer")
             .show_separator_line(false)
-            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(0, 8)))
+            .frame(
+                Frame::new()
+                    .fill(pal::bg())
+                    .inner_margin(Margin::symmetric(0, 8)),
+            )
             .show(ui, |ui| {
                 if can_write {
                     self.composer(ui, snap, c);
@@ -927,13 +938,13 @@ impl App {
                         } else {
                             "This device is no longer a contact: messages can't be sent."
                         })
-                        .color(MUTED),
+                        .color(pal::muted()),
                     );
                 }
             });
         let messages = self.engine.chats.messages(c.id);
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG))
+            .frame(Frame::new().fill(pal::bg()))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -947,7 +958,7 @@ impl App {
                                         "Say hello to {name}. Messages go straight to their \
                                          device, and wait on yours while they're offline."
                                     ))
-                                    .color(MUTED),
+                                    .color(pal::muted()),
                                 );
                             });
                         }
@@ -968,7 +979,7 @@ impl App {
                                 };
                                 let text = event_text(snap, c.group.as_ref(), &who, e);
                                 ui.vertical_centered(|ui| {
-                                    ui.label(RichText::new(text).small().color(FAINT));
+                                    ui.label(RichText::new(text).small().color(pal::faint()));
                                 });
                                 ui.add_space(4.0);
                                 last_author = None;
@@ -1037,7 +1048,7 @@ impl App {
                 ui.label(
                     RichText::new(format!("Replying to {who}: {line}"))
                         .small()
-                        .color(CYAN),
+                        .color(pal::cyan()),
                 );
                 if ui.small_button("×").clicked() {
                     self.chats.reply_to = None;
@@ -1046,7 +1057,11 @@ impl App {
         }
         if self.chats.editing.is_some() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Editing your message").small().color(CYAN));
+                ui.label(
+                    RichText::new("Editing your message")
+                        .small()
+                        .color(pal::cyan()),
+                );
                 if ui.small_button("×").clicked() {
                     self.chats.editing = None;
                     self.chats.drafts.remove(&id);
@@ -1131,7 +1146,7 @@ impl App {
             ui.memory_mut(|m| m.request_focus(edit_id));
         }
         if let Some(e) = &self.chats.error {
-            ui.label(RichText::new(e).small().color(ERR));
+            ui.label(RichText::new(e).small().color(pal::err()));
         }
     }
 
@@ -1197,7 +1212,11 @@ impl App {
                 ui.add_space((ui.available_width() - w).max(0.0));
             }
             let resp = Frame::new()
-                .fill(if m.mine { MINE } else { SURFACE_HI })
+                .fill(if m.mine {
+                    pal::mine()
+                } else {
+                    pal::surface_hi()
+                })
                 .corner_radius(12)
                 .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
@@ -1217,7 +1236,7 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         if show_author {
                             let name = member_name(snap, c.group.as_ref(), &m.author);
-                            ui.label(RichText::new(name).small().strong().color(VIOLET));
+                            ui.label(RichText::new(name).small().strong().color(pal::violet()));
                         }
                         if let Some((r, line)) = &m.reply {
                             let who = if r.author == me {
@@ -1226,23 +1245,29 @@ impl App {
                                 member_name(snap, c.group.as_ref(), &r.author)
                             };
                             Frame::new()
-                                .fill(Color32::from_black_alpha(60))
+                                .fill(pal::inset())
                                 .corner_radius(6)
                                 .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(who).small().strong().color(CYAN));
+                                    ui.label(
+                                        RichText::new(who).small().strong().color(pal::cyan()),
+                                    );
                                     ui.add(
-                                        egui::Label::new(RichText::new(line).small().color(MUTED))
-                                            .truncate(),
+                                        egui::Label::new(
+                                            RichText::new(line).small().color(pal::muted()),
+                                        )
+                                        .truncate(),
                                     );
                                 });
                         }
                         match &m.content {
                             Content::Text(t) => {
                                 ui.add(
-                                    egui::Label::new(RichText::new(t).color(TEXT).size(15.0))
-                                        .wrap()
-                                        .selectable(true),
+                                    egui::Label::new(
+                                        RichText::new(t).color(pal::text()).size(15.0),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
                                 );
                             }
                             Content::File(a) => self.file_body(ui, snap, id, m, a),
@@ -1250,29 +1275,34 @@ impl App {
                                 ui.label(
                                     RichText::new("This message was deleted")
                                         .italics()
-                                        .color(MUTED),
+                                        .color(pal::muted()),
                                 );
                             }
                             Content::Unknown | Content::Event(_) => {
                                 ui.label(
                                     RichText::new("This message needs a newer SwarmShare.")
                                         .italics()
-                                        .color(MUTED),
+                                        .color(pal::muted()),
                                 );
                             }
                         }
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(clock(m.sent_at)).size(11.0).color(FAINT));
+                            ui.label(
+                                RichText::new(clock(m.sent_at))
+                                    .size(11.0)
+                                    .color(pal::faint()),
+                            );
                             if m.edited {
-                                ui.label(RichText::new("edited").size(11.0).color(FAINT));
+                                ui.label(RichText::new("edited").size(11.0).color(pal::faint()));
                             }
                             if m.mine {
                                 tick(ui, m.tick);
                             }
                             if can_act {
-                                let more =
-                                    egui::Button::new(RichText::new("•••").size(11.0).color(FAINT))
-                                        .frame(false);
+                                let more = egui::Button::new(
+                                    RichText::new("•••").size(11.0).color(pal::faint()),
+                                )
+                                .frame(false);
                                 egui::containers::menu::MenuButton::from_button(more).ui(
                                     ui,
                                     |ui| {
@@ -1325,9 +1355,9 @@ impl App {
                     };
                     let b = egui::Button::new(RichText::new(text).size(13.0))
                         .fill(if r.mine {
-                            CYAN.gamma_multiply(0.2)
+                            pal::cyan().gamma_multiply(0.2)
                         } else {
-                            SURFACE
+                            pal::surface()
                         })
                         .corner_radius(10);
                     if ui.add(b).on_hover_text(names.join(", ")).clicked() && !c.left {
@@ -1415,20 +1445,22 @@ impl App {
                     Icon::File
                 },
                 18.0,
-                MUTED,
+                pal::muted(),
             );
             ui.vertical(|ui| {
-                ui.add(egui::Label::new(RichText::new(&a.name).strong().color(TEXT)).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(&a.name).strong().color(pal::text())).truncate(),
+                );
                 ui.label(
                     RichText::new(size_text(a.size, a.files))
                         .small()
-                        .color(MUTED),
+                        .color(pal::muted()),
                 );
             });
         });
         if let Some(caption) = &a.caption {
             ui.add(
-                egui::Label::new(RichText::new(caption).color(TEXT).size(15.0))
+                egui::Label::new(RichText::new(caption).color(pal::text()).size(15.0))
                     .wrap()
                     .selectable(true),
             );
@@ -1437,7 +1469,7 @@ impl App {
             ui.label(
                 RichText::new("Shared from this device")
                     .small()
-                    .color(FAINT),
+                    .color(pal::faint()),
             );
             return;
         }
@@ -1493,7 +1525,7 @@ impl App {
                         ui.label(
                             RichText::new("Waiting for someone who has it to be online")
                                 .small()
-                                .color(FAINT),
+                                .color(pal::faint()),
                         );
                     }
                 }
@@ -1503,7 +1535,7 @@ impl App {
                     }
                 }
                 TransferState::Failed(e) => {
-                    ui.label(RichText::new(e).small().color(ERR));
+                    ui.label(RichText::new(e).small().color(pal::err()));
                     if secondary(ui, "Try again") {
                         self.engine.send(Command::Resume(t.id));
                     }
@@ -1571,7 +1603,7 @@ fn contact_checklist(
         .filter(|c| c.endpoint_id.is_some_and(|k| !exclude.contains(&k)))
         .collect();
     if mutual.is_empty() {
-        ui.label(RichText::new("No more contacts to add.").color(MUTED));
+        ui.label(RichText::new("No more contacts to add.").color(pal::muted()));
     }
     for c in mutual {
         let Some(k) = c.endpoint_id else { continue };

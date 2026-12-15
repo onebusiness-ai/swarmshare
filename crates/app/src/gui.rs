@@ -38,21 +38,76 @@ use crate::{
     update,
 };
 
-// Palette, from crates/server/web/index.html.
-const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x12);
-const BG2: Color32 = Color32::from_rgb(0x0f, 0x12, 0x19);
-const SURFACE: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
-const SURFACE_HI: Color32 = Color32::from_rgb(0x1b, 0x21, 0x2f);
-const LINE: Color32 = Color32::from_rgb(0x23, 0x28, 0x38);
-const TEXT: Color32 = Color32::from_rgb(0xe9, 0xed, 0xf5);
-const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb6);
-const FAINT: Color32 = Color32::from_rgb(0x6b, 0x74, 0x86);
-const CYAN: Color32 = Color32::from_rgb(0x22, 0xd3, 0xee);
-const VIOLET: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
-const OK: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
-const WARN: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
-const ERR: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
-const ON_ACCENT: Color32 = Color32::from_rgb(0x07, 0x10, 0x18);
+/// The window's colours. Dark comes from crates/server/web/index.html; light is its daytime
+/// counterpart, with darker accents so they read on white.
+mod pal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use eframe::egui::Color32;
+
+    static LIGHT: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_light(light: bool) {
+        LIGHT.store(light, Ordering::Relaxed);
+    }
+
+    pub fn is_light() -> bool {
+        LIGHT.load(Ordering::Relaxed)
+    }
+
+    const fn rgb(c: u32) -> Color32 {
+        Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+    }
+
+    macro_rules! colours {
+        ($($name:ident: $dark:literal, $light:literal;)*) => {
+            $(
+                pub fn $name() -> Color32 {
+                    if is_light() { rgb($light) } else { rgb($dark) }
+                }
+            )*
+        };
+    }
+
+    colours! {
+        bg: 0x0b0d12, 0xf4f6fa;
+        bg2: 0x0f1219, 0xffffff;
+        surface: 0x141822, 0xffffff;
+        surface_hi: 0x1b212f, 0xebeef4;
+        line: 0x232838, 0xd9dee8;
+        text: 0xe9edf5, 0x151a24;
+        muted: 0x9aa4b6, 0x4d576a;
+        faint: 0x6b7486, 0x7a8396;
+        cyan: 0x22d3ee, 0x0891b2;
+        violet: 0xa78bfa, 0x7c3aed;
+        ok: 0x34d399, 0x059669;
+        warn: 0xfbbf24, 0xb45309;
+        err: 0xf87171, 0xdc2626;
+        on_accent: 0x071018, 0xffffff;
+        hovered: 0x242b3d, 0xe1e6ef;
+        active: 0x2b3348, 0xd3dae6;
+        // My chat bubbles.
+        mine: 0x123a45, 0xd5f1f7;
+    }
+
+    /// A light wash over surfaces: hover highlights and quotes.
+    pub fn wash(alpha: u8) -> Color32 {
+        if is_light() {
+            Color32::from_black_alpha(alpha / 2 + 4)
+        } else {
+            Color32::from_white_alpha(alpha)
+        }
+    }
+
+    /// A darker inset, like a quoted message.
+    pub fn inset() -> Color32 {
+        if is_light() {
+            Color32::from_black_alpha(14)
+        } else {
+            Color32::from_black_alpha(60)
+        }
+    }
+}
 
 /// Whether a window can be shown here (not over SSH or on a headless server).
 pub fn available() -> bool {
@@ -236,8 +291,27 @@ fn tray_status(snap: &Snapshot) -> String {
     }
 }
 
+/// Follows the Theme setting (and, on System, the system's), restyling when it changes.
+fn follow_theme(ctx: &egui::Context, choice: engine::Theme) {
+    let light = match choice {
+        engine::Theme::Light => true,
+        engine::Theme::Dark => false,
+        engine::Theme::System => ctx.system_theme() == Some(egui::Theme::Light),
+    };
+    if light != pal::is_light() {
+        pal::set_light(light);
+        apply_theme(ctx);
+        ctx.request_repaint();
+    }
+}
+
 fn apply_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
+    let light = pal::is_light();
+    ctx.set_theme(if light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    });
     ctx.all_styles_mut(|style| {
         style.text_styles = [
             (TextStyle::Heading, FontId::proportional(26.0)),
@@ -251,38 +325,43 @@ fn apply_theme(ctx: &egui::Context) {
         style.spacing.button_padding = vec2(14.0, 7.0);
         style.spacing.interact_size.y = 32.0;
 
+        style.visuals = if light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
         let v = &mut style.visuals;
-        v.dark_mode = true;
-        v.panel_fill = BG;
-        v.window_fill = SURFACE;
-        v.extreme_bg_color = BG2;
-        v.faint_bg_color = SURFACE;
-        v.override_text_color = Some(TEXT);
-        v.hyperlink_color = CYAN;
-        v.selection.bg_fill = CYAN.gamma_multiply(0.35);
-        v.selection.stroke = Stroke::new(1.0, CYAN);
-        v.window_stroke = Stroke::new(1.0, LINE);
+        v.dark_mode = !light;
+        v.panel_fill = pal::bg();
+        v.window_fill = pal::surface();
+        v.extreme_bg_color = pal::bg2();
+        v.faint_bg_color = pal::surface();
+        v.override_text_color = Some(pal::text());
+        v.hyperlink_color = pal::cyan();
+        v.selection.bg_fill = pal::cyan().gamma_multiply(0.35);
+        v.selection.stroke = Stroke::new(1.0, pal::cyan());
+        v.window_stroke = Stroke::new(1.0, pal::line());
         v.window_corner_radius = CornerRadius::same(14);
         let w = &mut v.widgets;
         for (state, fill) in [
-            (&mut w.noninteractive, SURFACE),
-            (&mut w.inactive, SURFACE_HI),
-            (&mut w.hovered, Color32::from_rgb(0x24, 0x2b, 0x3d)),
-            (&mut w.active, Color32::from_rgb(0x2b, 0x33, 0x48)),
-            (&mut w.open, SURFACE_HI),
+            (&mut w.noninteractive, pal::surface()),
+            (&mut w.inactive, pal::surface_hi()),
+            (&mut w.hovered, pal::hovered()),
+            (&mut w.active, pal::active()),
+            (&mut w.open, pal::surface_hi()),
         ] {
             state.bg_fill = fill;
             state.weak_bg_fill = fill;
             state.corner_radius = CornerRadius::same(9);
         }
-        w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, MUTED);
-        w.inactive.bg_stroke = Stroke::new(1.0, LINE);
-        w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-        w.hovered.bg_stroke = Stroke::new(1.0, CYAN.gamma_multiply(0.6));
-        w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
-        w.active.bg_stroke = Stroke::new(1.0, CYAN);
-        w.active.fg_stroke = Stroke::new(1.0, TEXT);
+        w.noninteractive.bg_stroke = Stroke::new(1.0, pal::line());
+        w.noninteractive.fg_stroke = Stroke::new(1.0, pal::muted());
+        w.inactive.bg_stroke = Stroke::new(1.0, pal::line());
+        w.inactive.fg_stroke = Stroke::new(1.0, pal::text());
+        w.hovered.bg_stroke = Stroke::new(1.0, pal::cyan().gamma_multiply(0.6));
+        w.hovered.fg_stroke = Stroke::new(1.0, pal::text());
+        w.active.bg_stroke = Stroke::new(1.0, pal::cyan());
+        w.active.fg_stroke = Stroke::new(1.0, pal::text());
     });
 }
 
@@ -459,6 +538,7 @@ impl eframe::App for App {
     /// the tray menu, notifications and updates must work then too.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snap = self.engine.snapshot();
+        follow_theme(ctx, snap.theme);
         self.skip_ui = self.background(ctx, &snap);
         self.poll_snapshot(ctx);
         #[cfg(feature = "dev-screenshot")]
@@ -497,16 +577,16 @@ impl eframe::App for App {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(BG2)
+                    .fill(pal::bg2())
                     .inner_margin(Margin::symmetric(16, 20))
-                    .stroke(Stroke::new(1.0, LINE)),
+                    .stroke(Stroke::new(1.0, pal::line())),
             )
             .show(ui, |ui| self.sidebar(ui, &snap));
 
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(BG)
+                    .fill(pal::bg())
                     .inner_margin(Margin::symmetric(36, 28)),
             )
             .show(ui, |ui| {
@@ -704,8 +784,8 @@ mod dev {
 
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(pal::surface())
+        .stroke(Stroke::new(1.0, pal::line()))
         .corner_radius(14)
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
@@ -716,9 +796,9 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 
 fn primary(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     let (fg, bg) = if enabled {
-        (ON_ACCENT, CYAN)
+        (pal::on_accent(), pal::cyan())
     } else {
-        (FAINT, SURFACE_HI)
+        (pal::faint(), pal::surface_hi())
     };
     let button = egui::Button::new(RichText::new(text).color(fg).strong())
         .fill(bg)
@@ -738,7 +818,7 @@ fn secondary(ui: &mut Ui, text: &str) -> bool {
 
 fn danger(ui: &mut Ui, text: &str) -> bool {
     ui.add(
-        egui::Button::new(RichText::new(text).color(ERR))
+        egui::Button::new(RichText::new(text).color(pal::err()))
             .corner_radius(10)
             .min_size(vec2(0.0, 34.0)),
     )
@@ -750,17 +830,17 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
         FontId::proportional(15.0),
-        if on { TEXT } else { MUTED },
+        if on { pal::text() } else { pal::muted() },
     );
     let size = vec2(galley.size().x + 58.0, 40.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
     let (fill, stroke) = if on {
-        (CYAN.gamma_multiply(0.14), CYAN)
+        (pal::cyan().gamma_multiply(0.14), pal::cyan())
     } else if response.hovered() {
-        (SURFACE_HI, CYAN.gamma_multiply(0.5))
+        (pal::surface_hi(), pal::cyan().gamma_multiply(0.5))
     } else {
-        (SURFACE_HI, LINE)
+        (pal::surface_hi(), pal::line())
     };
     p.rect(
         rect,
@@ -771,29 +851,29 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> egui::Response {
     );
     let dot = rect.left_center() + vec2(22.0, 0.0);
     if on {
-        p.circle_filled(dot, 9.0, CYAN);
+        p.circle_filled(dot, 9.0, pal::cyan());
         p.add(egui::Shape::line(
             vec![
                 dot + vec2(-4.0, 0.0),
                 dot + vec2(-1.0, 3.5),
                 dot + vec2(4.5, -3.5),
             ],
-            Stroke::new(2.0, ON_ACCENT),
+            Stroke::new(2.0, pal::on_accent()),
         ));
     } else {
-        p.circle_stroke(dot, 8.5, Stroke::new(1.5, FAINT));
+        p.circle_stroke(dot, 8.5, Stroke::new(1.5, pal::faint()));
     }
     p.galley(
         rect.left_center() + vec2(40.0, -galley.size().y / 2.0),
         galley,
-        TEXT,
+        pal::text(),
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn page_title(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.label(RichText::new(title).heading().strong());
-    ui.label(RichText::new(subtitle).color(MUTED));
+    ui.label(RichText::new(subtitle).color(pal::muted()));
     ui.add_space(14.0);
 }
 
@@ -803,7 +883,7 @@ fn section(ui: &mut Ui, text: &str) {
         RichText::new(text.to_uppercase())
             .small()
             .strong()
-            .color(FAINT),
+            .color(pal::faint()),
     );
 }
 
@@ -812,7 +892,7 @@ fn empty_state(ui: &mut Ui, title: &str, text: &str) {
         ui.vertical_centered(|ui| {
             ui.add_space(18.0);
             ui.label(RichText::new(title).size(17.0).strong());
-            ui.label(RichText::new(text).color(MUTED));
+            ui.label(RichText::new(text).color(pal::muted()));
             ui.add_space(18.0);
         });
     });
@@ -894,21 +974,21 @@ impl App {
             ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, 10, SURFACE_HI);
+            painter.rect_filled(rect, 10, pal::surface_hi());
             painter.rect_filled(
                 egui::Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(3.0, 20.0)),
                 2,
-                CYAN,
+                pal::cyan(),
             );
         } else if response.hovered() {
-            painter.rect_filled(rect, 10, SURFACE);
+            painter.rect_filled(rect, 10, pal::surface());
         }
-        let color = if selected { TEXT } else { MUTED };
+        let color = if selected { pal::text() } else { pal::muted() };
         paint_icon(
             painter,
             egui::Rect::from_center_size(rect.left_center() + vec2(24.0, 0.0), vec2(18.0, 18.0)),
             icon,
-            if selected { CYAN } else { FAINT },
+            if selected { pal::cyan() } else { pal::faint() },
         );
         painter.text(
             rect.left_center() + vec2(44.0, 0.0),
@@ -919,13 +999,13 @@ impl App {
         );
         if badge > 0 {
             let center = rect.right_center() - vec2(22.0, 0.0);
-            painter.circle_filled(center, 11.0, VIOLET);
+            painter.circle_filled(center, 11.0, pal::violet());
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
                 badge.to_string(),
                 FontId::proportional(12.0),
-                ON_ACCENT,
+                pal::on_accent(),
             );
         }
         if response.clicked() {
@@ -941,7 +1021,7 @@ impl App {
             .frame(Frame::new())
             .show(ui, |ui| device_card(ui, snap));
         ui.horizontal(|ui| {
-            icon(ui, Icon::Logo, 34.0, CYAN);
+            icon(ui, Icon::Logo, 34.0, pal::cyan());
             ui.label(RichText::new("SwarmShare").size(20.0).strong());
         });
         ui.add_space(22.0);
@@ -970,8 +1050,8 @@ impl App {
 
 fn device_card(ui: &mut Ui, snap: &Snapshot) {
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(pal::surface())
+        .stroke(Stroke::new(1.0, pal::line()))
         .corner_radius(12)
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
@@ -981,7 +1061,7 @@ fn device_card(ui: &mut Ui, snap: &Snapshot) {
                     RichText::new("YOUR DEVICE ID")
                         .small()
                         .strong()
-                        .color(FAINT),
+                        .color(pal::faint()),
                 );
                 match &snap.device {
                     Some(d) => {
@@ -989,29 +1069,29 @@ fn device_card(ui: &mut Ui, snap: &Snapshot) {
                             RichText::new(&d.device_id)
                                 .font(FontId::monospace(18.0))
                                 .strong()
-                                .color(CYAN),
+                                .color(pal::cyan()),
                         );
-                        ui.label(RichText::new(&d.name).small().color(MUTED));
+                        ui.label(RichText::new(&d.name).small().color(pal::muted()));
                         if secondary(ui, "Copy ID") {
                             ui.ctx().copy_text(d.device_id.clone());
                         }
                     }
                     None => {
-                        ui.label(RichText::new("Setting up…").color(MUTED));
+                        ui.label(RichText::new("Setting up…").color(pal::muted()));
                     }
                 }
             });
         });
     ui.add_space(8.0);
     let (dot, text) = match &snap.status {
-        Status::Online => (OK, "Online".to_owned()),
-        Status::Starting => (WARN, "Connecting…".to_owned()),
-        Status::Offline(_) => (ERR, "Offline, retrying".to_owned()),
+        Status::Online => (pal::ok(), "Online".to_owned()),
+        Status::Starting => (pal::warn(), "Connecting…".to_owned()),
+        Status::Offline(_) => (pal::err(), "Offline, retrying".to_owned()),
     };
     let status = ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 4.5, dot);
-        ui.label(RichText::new(text).small().color(MUTED));
+        ui.label(RichText::new(text).small().color(pal::muted()));
     });
     if let Status::Offline(e) = &snap.status {
         status.response.on_hover_text(e);
@@ -1030,20 +1110,20 @@ impl App {
 
         // Drop zone.
         let zone = Frame::new()
-            .fill(BG2)
-            .stroke(Stroke::new(1.5, LINE))
+            .fill(pal::bg2())
+            .stroke(Stroke::new(1.5, pal::line()))
             .corner_radius(16)
             .inner_margin(Margin::same(26))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
-                    icon(ui, Icon::Send, 34.0, CYAN);
+                    icon(ui, Icon::Send, 34.0, pal::cyan());
                     ui.label(
                         RichText::new("Drop files or folders here")
                             .size(17.0)
                             .strong(),
                     );
-                    ui.label(RichText::new("or").color(FAINT));
+                    ui.label(RichText::new("or").color(pal::faint()));
                     ui.horizontal(|ui| {
                         // Centered by hand: a row takes the full width.
                         ui.add_space(((ui.available_width() - 270.0) / 2.0).max(0.0));
@@ -1075,12 +1155,12 @@ impl App {
                         let meta = std::fs::metadata(path).ok();
                         let folder = meta.as_ref().is_some_and(|m| m.is_dir());
                         let kind = if folder { Icon::Folder } else { Icon::File };
-                        icon(ui, kind, 18.0, VIOLET);
+                        icon(ui, kind, 18.0, pal::violet());
                         ui.label(RichText::new(name).strong());
                         if folder {
-                            ui.label(RichText::new("Folder").color(FAINT));
+                            ui.label(RichText::new("Folder").color(pal::faint()));
                         } else if let Some(m) = meta {
-                            ui.label(RichText::new(human(m.len())).color(FAINT));
+                            ui.label(RichText::new(human(m.len())).color(pal::faint()));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Remove").clicked() {
@@ -1104,7 +1184,7 @@ impl App {
                     RichText::new(
                         "Files only go to people you've added and who added you back. Share your Device ID to get started.",
                     )
-                    .color(MUTED),
+                    .color(pal::muted()),
                 );
                 if secondary(ui, "Add a contact") {
                     self.page = Page::Contacts;
@@ -1114,7 +1194,7 @@ impl App {
             card(ui, |ui| {
                 let groups = snap.book.groups();
                 if !groups.is_empty() {
-                    ui.label(RichText::new("Groups").small().color(FAINT));
+                    ui.label(RichText::new("Groups").small().color(pal::faint()));
                     ui.horizontal_wrapped(|ui| {
                         for g in groups {
                             // Picking a group ticks its contacts below, so it's always
@@ -1143,7 +1223,7 @@ impl App {
                         }
                     });
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Contacts").small().color(FAINT));
+                    ui.label(RichText::new("Contacts").small().color(pal::faint()));
                 }
                 ui.horizontal_wrapped(|ui| {
                     for c in &mutual {
@@ -1180,7 +1260,7 @@ impl App {
                 } else {
                     "Pick at least one contact or group."
                 };
-                ui.label(RichText::new(hint).color(FAINT));
+                ui.label(RichText::new(hint).color(pal::faint()));
             }
         });
 
@@ -1189,7 +1269,7 @@ impl App {
             ui.label(
                 RichText::new("Keep SwarmShare open until your contacts have downloaded.")
                     .small()
-                    .color(FAINT),
+                    .color(pal::faint()),
             );
             for s in &snap.shares {
                 card(ui, |ui| {
@@ -1200,7 +1280,8 @@ impl App {
                                     .on_hover_text(s.path.display().to_string());
                                 if s.size > 0 || s.files.is_some() {
                                     ui.label(
-                                        RichText::new(size_text(s.size, s.files)).color(FAINT),
+                                        RichText::new(size_text(s.size, s.files))
+                                            .color(pal::faint()),
                                     );
                                 }
                             });
@@ -1210,9 +1291,9 @@ impl App {
                                 .map(|id| snap.contact_name(id))
                                 .collect();
                             let status = if let Some(e) = &s.error {
-                                RichText::new(e).color(ERR)
+                                RichText::new(e).color(pal::err())
                             } else if s.hashing {
-                                RichText::new("Preparing…").color(WARN)
+                                RichText::new("Preparing…").color(pal::warn())
                             } else if s.peers > 0 {
                                 RichText::new(format!(
                                     "Sent {} · {} device{}",
@@ -1220,18 +1301,18 @@ impl App {
                                     s.peers,
                                     if s.peers == 1 { "" } else { "s" }
                                 ))
-                                .color(OK)
+                                .color(pal::ok())
                             } else {
-                                RichText::new("Waiting for downloads").color(MUTED)
+                                RichText::new("Waiting for downloads").color(pal::muted())
                             };
                             ui.horizontal(|ui| {
                                 if !to.is_empty() {
                                     ui.label(
                                         RichText::new(format!("To {}", name_list(&to)))
-                                            .color(MUTED),
+                                            .color(pal::muted()),
                                     )
                                     .on_hover_text(to.join("\n"));
-                                    ui.label(RichText::new("·").color(FAINT));
+                                    ui.label(RichText::new("·").color(pal::faint()));
                                 }
                                 ui.label(status);
                             });
@@ -1257,7 +1338,7 @@ impl App {
             ui.label(
                 RichText::new(format!("Saving to {}", snap.download_dir.display()))
                     .small()
-                    .color(FAINT),
+                    .color(pal::faint()),
             );
             if ui.small_button("Change…").clicked()
                 && let Some(dir) = rfd::FileDialog::new()
@@ -1284,14 +1365,18 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(snap.offer_sender(o)).strong().color(CYAN));
-                            ui.label(RichText::new("wants to send you").color(MUTED));
+                            ui.label(
+                                RichText::new(snap.offer_sender(o))
+                                    .strong()
+                                    .color(pal::cyan()),
+                            );
+                            ui.label(RichText::new("wants to send you").color(pal::muted()));
                         });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&o.name).size(17.0).strong());
-                            ui.label(RichText::new(size_text(o.size, o.files)).color(FAINT));
+                            ui.label(RichText::new(size_text(o.size, o.files)).color(pal::faint()));
                         });
-                        ui.label(RichText::new(ago(o.created_at)).small().color(FAINT));
+                        ui.label(RichText::new(ago(o.created_at)).small().color(pal::faint()));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if primary(ui, "Accept", true) {
@@ -1325,7 +1410,7 @@ impl App {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&t.name).size(16.0).strong());
-                    ui.label(RichText::new(format!("from {}", t.from)).color(MUTED));
+                    ui.label(RichText::new(format!("from {}", t.from)).color(pal::muted()));
                 });
                 let p = &t.progress;
                 let total = p.total.max(t.size).max(1);
@@ -1336,10 +1421,10 @@ impl App {
                 };
                 let fraction = done as f32 / total as f32;
                 let color = match t.state {
-                    TransferState::Done => OK,
-                    TransferState::Failed(_) => ERR,
-                    TransferState::Paused => FAINT,
-                    TransferState::Running => CYAN,
+                    TransferState::Done => pal::ok(),
+                    TransferState::Failed(_) => pal::err(),
+                    TransferState::Paused => pal::faint(),
+                    TransferState::Running => pal::cyan(),
                 };
                 ui.add(
                     egui::ProgressBar::new(fraction)
@@ -1352,24 +1437,24 @@ impl App {
                         Some(path) => format!("Saved to {}", path.display()),
                         None => "Done".into(),
                     })
-                    .color(OK),
-                    (TransferState::Failed(e), _) => RichText::new(e).color(ERR),
+                    .color(pal::ok()),
+                    (TransferState::Failed(e), _) => RichText::new(e).color(pal::err()),
                     (TransferState::Paused, _) => {
                         RichText::new(format!("Paused · {} of {}", human(done), human(total)))
-                            .color(MUTED)
+                            .color(pal::muted())
                     }
                     (TransferState::Running, Phase::Connecting) => {
-                        RichText::new(format!("Connecting to {}…", t.from)).color(MUTED)
+                        RichText::new(format!("Connecting to {}…", t.from)).color(pal::muted())
                     }
                     (TransferState::Running, Phase::Checking) => {
-                        RichText::new("Checking what's already downloaded…").color(MUTED)
+                        RichText::new("Checking what's already downloaded…").color(pal::muted())
                     }
                     (TransferState::Running, Phase::Retrying { error, wait_secs }) => {
                         RichText::new(format!(
                             "Waiting for {} · retrying in {:.0}s ({error})",
                             t.from, wait_secs
                         ))
-                        .color(WARN)
+                        .color(pal::warn())
                     }
                     (TransferState::Running, Phase::Transferring) => RichText::new(format!(
                         "{} of {} · {}/s{}{}",
@@ -1382,7 +1467,7 @@ impl App {
                         },
                         eta(total.saturating_sub(done), p.rate)
                     ))
-                    .color(MUTED),
+                    .color(pal::muted()),
                 };
                 ui.horizontal(|ui| {
                     if t.state == TransferState::Running && p.sources > 0 {
@@ -1469,12 +1554,12 @@ impl App {
             });
             if let Some(d) = &snap.device {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("You are").small().color(FAINT));
+                    ui.label(RichText::new("You are").small().color(pal::faint()));
                     ui.label(RichText::new(&d.name).strong());
                     ui.label(
                         RichText::new(&d.device_id)
                             .font(FontId::monospace(13.0))
-                            .color(CYAN),
+                            .color(pal::cyan()),
                     );
                     if ui.small_button("Copy").clicked() {
                         ui.ctx().copy_text(d.device_id.clone());
@@ -1514,7 +1599,8 @@ impl App {
         if mutual.is_empty() {
             card(ui, |ui| {
                 ui.label(
-                    RichText::new("No contacts yet. Add someone's Device ID above.").color(MUTED),
+                    RichText::new("No contacts yet. Add someone's Device ID above.")
+                        .color(pal::muted()),
                 );
             });
         }
@@ -1581,19 +1667,20 @@ impl App {
                     .unwrap_or('?')
                     .to_uppercase()
                     .to_string();
-                ui.painter().circle_filled(r.center(), 18.0, SURFACE_HI);
+                ui.painter()
+                    .circle_filled(r.center(), 18.0, pal::surface_hi());
                 ui.painter().text(
                     r.center(),
                     Align2::CENTER_CENTER,
                     initial,
                     FontId::proportional(16.0),
-                    VIOLET,
+                    pal::violet(),
                 );
                 let presence = presence(c);
                 if presence.as_deref() == Some("Online") {
                     let dot = r.right_bottom() - vec2(5.0, 5.0);
-                    ui.painter().circle_filled(dot, 6.0, SURFACE);
-                    ui.painter().circle_filled(dot, 4.5, OK);
+                    ui.painter().circle_filled(dot, 6.0, pal::surface());
+                    ui.painter().circle_filled(dot, 4.5, pal::ok());
                 }
                 if self
                     .edit_contact
@@ -1613,20 +1700,24 @@ impl App {
                         }
                         // Their device's own name stays visible next to yours for them.
                         if named && let Some(own) = &c.name {
-                            ui.label(RichText::new(own).color(MUTED));
+                            ui.label(RichText::new(own).color(pal::muted()));
                         }
                         if let Some(p) = &presence {
-                            let color = if p == "Online" { OK } else { FAINT };
+                            let color = if p == "Online" {
+                                pal::ok()
+                            } else {
+                                pal::faint()
+                            };
                             ui.label(RichText::new(format!("· {p}")).small().color(color));
                         }
                     });
                     ui.label(
                         RichText::new(&c.device_id)
                             .font(FontId::monospace(13.0))
-                            .color(FAINT),
+                            .color(pal::faint()),
                     );
                     if let Some(since) = book::since(c) {
-                        ui.label(RichText::new(since).small().color(FAINT))
+                        ui.label(RichText::new(since).small().color(pal::faint()))
                             .on_hover_text(book::since_exact(c).unwrap_or_default());
                     }
                 });
@@ -1676,7 +1767,7 @@ impl App {
                         RichText::new(
                             "Send to several contacts at once. Only you see your groups.",
                         )
-                        .color(MUTED),
+                        .color(pal::muted()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if secondary(ui, "New group") {
@@ -1706,10 +1797,12 @@ impl App {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&g.name).strong());
-                            ui.label(RichText::new(people(g.members.len())).color(FAINT));
+                            ui.label(RichText::new(people(g.members.len())).color(pal::faint()));
                             if connected < g.members.len() {
                                 let n = g.members.len() - connected;
-                                ui.label(RichText::new(format!("{n} not connected")).color(WARN));
+                                ui.label(
+                                    RichText::new(format!("{n} not connected")).color(pal::warn()),
+                                );
                             }
                         });
                         let list = if names.is_empty() {
@@ -1717,7 +1810,7 @@ impl App {
                         } else {
                             name_list(&names)
                         };
-                        ui.label(RichText::new(list).color(MUTED))
+                        ui.label(RichText::new(list).color(pal::muted()))
                             .on_hover_text(names.join("\n"));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1774,7 +1867,7 @@ impl App {
                     .desired_width(300.0)
                     .margin(Margin::symmetric(10, 8)),
             );
-            ui.label(RichText::new("Who's in it?").small().color(FAINT));
+            ui.label(RichText::new("Who's in it?").small().color(pal::faint()));
             ui.horizontal_wrapped(|ui| {
                 // Members you're no longer connected with are listed too, so they can be
                 // taken out.
@@ -1815,7 +1908,10 @@ impl App {
                     open = false;
                 }
                 if taken {
-                    ui.label(RichText::new("You already have a group with this name.").color(WARN));
+                    ui.label(
+                        RichText::new("You already have a group with this name.")
+                            .color(pal::warn()),
+                    );
                 }
             });
         });
@@ -1993,8 +2089,8 @@ impl App {
             return;
         }
         Frame::new()
-            .fill(CYAN.gamma_multiply(0.10))
-            .stroke(Stroke::new(1.0, CYAN.gamma_multiply(0.5)))
+            .fill(pal::cyan().gamma_multiply(0.10))
+            .stroke(Stroke::new(1.0, pal::cyan().gamma_multiply(0.5)))
             .corner_radius(14)
             .inner_margin(Margin::symmetric(18, 12))
             .show(ui, |ui| {
@@ -2011,7 +2107,7 @@ impl App {
                         } else {
                             "It also installs by itself next time you open SwarmShare."
                         };
-                        ui.label(RichText::new(text).small().color(MUTED));
+                        ui.label(RichText::new(text).small().color(pal::muted()));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if primary(ui, "Quit & Reopen", true) {
@@ -2031,11 +2127,14 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new("Updates").strong());
             let (text, color) = match (&u.ready, &u.outcome) {
-                _ if u.checking => ("Checking for updates…".to_owned(), MUTED),
-                (Some(v), _) => (format!("Version {v} is ready to install."), OK),
-                (None, Some(Ok(()))) => ("You have the latest version.".to_owned(), MUTED),
-                (None, Some(Err(e))) => (format!("Couldn't update: {e}"), ERR),
-                (None, None) => (format!("You have version {}.", update::VERSION), MUTED),
+                _ if u.checking => ("Checking for updates…".to_owned(), pal::muted()),
+                (Some(v), _) => (format!("Version {v} is ready to install."), pal::ok()),
+                (None, Some(Ok(()))) => ("You have the latest version.".to_owned(), pal::muted()),
+                (None, Some(Err(e))) => (format!("Couldn't update: {e}"), pal::err()),
+                (None, None) => (
+                    format!("You have version {}.", update::VERSION),
+                    pal::muted(),
+                ),
             };
             ui.label(RichText::new(text).color(color));
             let mut auto = u.auto;
@@ -2065,15 +2164,30 @@ impl App {
         );
 
         card(ui, |ui| {
+            ui.label(RichText::new("Appearance").strong());
+            ui.horizontal(|ui| {
+                for (t, label) in [
+                    (engine::Theme::System, "Same as system"),
+                    (engine::Theme::Light, "Light"),
+                    (engine::Theme::Dark, "Dark"),
+                ] {
+                    if ui.selectable_label(snap.theme == t, label).clicked() && snap.theme != t {
+                        self.engine.send(Command::SetTheme(t));
+                    }
+                }
+            });
+        });
+
+        card(ui, |ui| {
             ui.label(RichText::new("Device name").strong());
             ui.label(
                 RichText::new("Shown to your contacts next to your Device ID.")
                     .small()
-                    .color(FAINT),
+                    .color(pal::faint()),
             );
             // The name isn't known until the device has connected for the first time.
             let Some(current) = snap.device.as_ref().map(|d| d.name.clone()) else {
-                ui.label(RichText::new("Connecting…").color(MUTED));
+                ui.label(RichText::new("Connecting…").color(pal::muted()));
                 return;
             };
             let name = self.rename.get_or_insert_with(|| current.clone());
@@ -2103,7 +2217,7 @@ impl App {
                 ui.label(
                     RichText::new(snap.download_dir.display().to_string())
                         .font(FontId::monospace(13.0))
-                        .color(MUTED),
+                        .color(pal::muted()),
                 );
             });
             ui.horizontal(|ui| {
@@ -2131,7 +2245,7 @@ impl App {
                     "Contacts who download the same file can get parts of it from you too, while SwarmShare is running. Only your mutual contacts can ask, and only for files they were sent themselves.",
                 )
                 .small()
-                .color(MUTED),
+                .color(pal::muted()),
             );
         });
 
@@ -2174,7 +2288,7 @@ impl App {
                     "When off, contacts don't see when you've read their messages, and you don't see when they've read yours.",
                 )
                 .small()
-                .color(MUTED),
+                .color(pal::muted()),
             );
             ui.add_space(4.0);
             let mut show = snap.show_online;
@@ -2189,7 +2303,7 @@ impl App {
                     "When off, contacts don't see whether you're online or when you were last seen, and you don't see theirs.",
                 )
                 .small()
-                .color(MUTED),
+                .color(pal::muted()),
             );
             ui.add_space(4.0);
             ui.label(
@@ -2197,7 +2311,7 @@ impl App {
                     "Messages and files go straight between devices; no server keeps them. When two networks don't allow a direct connection, the encrypted data passes through the relay, which can't read it and keeps nothing. A green P2P or red Relay badge shows which is in use.",
                 )
                 .small()
-                .color(MUTED),
+                .color(pal::muted()),
             );
         });
 
@@ -2226,7 +2340,7 @@ impl App {
                     "This desktop has no {place} icons, so closing the window quits SwarmShare."
                 )
             };
-            ui.label(RichText::new(text).small().color(MUTED));
+            ui.label(RichText::new(text).small().color(pal::muted()));
             ui.add_space(6.0);
             let mut notify = snap.notify;
             if ui
@@ -2240,7 +2354,7 @@ impl App {
                     "While the window is closed or not in front. Clicking the notification opens the Inbox.",
                 )
                 .small()
-                .color(MUTED),
+                .color(pal::muted()),
             );
             ui.add_space(6.0);
             let mut login = snap.start_at_login;
@@ -2253,7 +2367,7 @@ impl App {
             ui.label(
                 RichText::new("It starts in the background, without opening the window.")
                     .small()
-                    .color(MUTED),
+                    .color(pal::muted()),
             );
         });
 
@@ -2267,14 +2381,14 @@ impl App {
                 .num_columns(2)
                 .spacing([24.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Version").color(FAINT));
+                    ui.label(RichText::new("Version").color(pal::faint()));
                     ui.label(env!("CARGO_PKG_VERSION"));
                     ui.end_row();
-                    ui.label(RichText::new("Server").color(FAINT));
+                    ui.label(RichText::new("Server").color(pal::faint()));
                     ui.label(&snap.coordinator);
                     ui.end_row();
                     if let Some(d) = &snap.device {
-                        ui.label(RichText::new("Device ID").color(FAINT));
+                        ui.label(RichText::new("Device ID").color(pal::faint()));
                         ui.label(RichText::new(&d.device_id).font(FontId::monospace(14.0)));
                         ui.end_row();
                     }
@@ -2296,19 +2410,23 @@ fn toasts(ctx: &egui::Context, snap: &Snapshot) {
             ui.set_max_width(380.0);
             for n in snap.notices.iter().rev().take(4) {
                 Frame::new()
-                    .fill(SURFACE_HI)
+                    .fill(pal::surface_hi())
                     .stroke(Stroke::new(
                         1.0,
                         if n.error {
-                            ERR
+                            pal::err()
                         } else {
-                            CYAN.gamma_multiply(0.5)
+                            pal::cyan().gamma_multiply(0.5)
                         },
                     ))
                     .corner_radius(12)
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&n.text).color(if n.error { ERR } else { TEXT }));
+                        ui.label(RichText::new(&n.text).color(if n.error {
+                            pal::err()
+                        } else {
+                            pal::text()
+                        }));
                     });
             }
         });
@@ -2320,11 +2438,11 @@ fn drop_overlay(ctx: &egui::Context) {
         egui::Order::Foreground,
         egui::Id::unique("swarmshare-drop"),
     ));
-    painter.rect_filled(rect, 0, BG.gamma_multiply(0.85));
+    painter.rect_filled(rect, 0, pal::bg().gamma_multiply(0.85));
     painter.rect_stroke(
         rect.shrink(16.0),
         18,
-        Stroke::new(2.0, CYAN),
+        Stroke::new(2.0, pal::cyan()),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -2332,7 +2450,7 @@ fn drop_overlay(ctx: &egui::Context) {
         Align2::CENTER_CENTER,
         "Drop to send",
         FontId::proportional(28.0),
-        TEXT,
+        pal::text(),
     );
 }
 

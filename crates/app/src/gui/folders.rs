@@ -65,11 +65,11 @@ fn status(f: &FolderView) -> (String, Color32) {
     if f.removed {
         return (
             "You were removed from this folder. Its files stay on this computer.".into(),
-            WARN,
+            pal::warn(),
         );
     }
     if let Some(e) = &f.error {
-        return (e.clone(), ERR);
+        return (e.clone(), pal::err());
     }
     if let Some(b) = &f.busy {
         return (
@@ -81,7 +81,7 @@ fn status(f: &FolderView) -> (String, Color32) {
                 get::human(f.rate),
                 eta(f.total.saturating_sub(f.received), f.rate)
             ),
-            CYAN,
+            pal::cyan(),
         );
     }
     if f.waiting > 0 {
@@ -92,7 +92,7 @@ fn status(f: &FolderView) -> (String, Color32) {
                 human(f.waiting_bytes),
                 if f.waiting == 1 { "it" } else { "them" }
             ),
-            WARN,
+            pal::warn(),
         );
     }
     let online = f.members.iter().filter(|m| m.connected).count() - 1;
@@ -107,7 +107,7 @@ fn status(f: &FolderView) -> (String, Color32) {
             get::files(f.files as u32),
             human(f.bytes)
         ),
-        OK,
+        pal::ok(),
     )
 }
 
@@ -120,7 +120,7 @@ impl App {
         );
         let (folders, invites) = self.engine.folders.view();
         if let Some(e) = &self.folders.error {
-            ui.label(RichText::new(e).color(ERR));
+            ui.label(RichText::new(e).color(pal::err()));
             ui.add_space(6.0);
         }
         if !invites.is_empty() {
@@ -156,7 +156,7 @@ impl App {
         let me = self.engine.folders.id();
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                icon(ui, Icon::Folder, 30.0, VIOLET);
+                icon(ui, Icon::Folder, 30.0, pal::violet());
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&i.name).strong());
                     let from = if i.from == i.owner {
@@ -175,7 +175,7 @@ impl App {
                             role(i.can_edit).to_lowercase()
                         ))
                         .small()
-                        .color(MUTED),
+                        .color(pal::muted()),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -250,7 +250,7 @@ impl App {
             p.root.display()
         );
         ui.add_space(4.0);
-        ui.label(RichText::new(text).small().color(WARN));
+        ui.label(RichText::new(text).small().color(pal::warn()));
         let yes = if p.moving {
             format!("Move \u{201c}{name}\u{201d} here")
         } else {
@@ -272,7 +272,7 @@ impl App {
         let me = self.engine.folders.id();
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                icon(ui, Icon::Folder, 30.0, CYAN);
+                icon(ui, Icon::Folder, 30.0, pal::cyan());
                 let buttons = if f.mine { 380.0 } else { 260.0 };
                 ui.vertical(|ui| {
                     ui.set_max_width((ui.available_width() - buttons).max(120.0));
@@ -281,7 +281,7 @@ impl App {
                         egui::Label::new(
                             RichText::new(f.root.display().to_string())
                                 .small()
-                                .color(FAINT),
+                                .color(pal::faint()),
                         )
                         .truncate(),
                     )
@@ -340,14 +340,18 @@ impl App {
                 } else {
                     "This computer stops receiving changes. Its files stay here."
                 };
-                ui.label(RichText::new(text).small().color(WARN));
+                ui.label(RichText::new(text).small().color(pal::warn()));
             }
             if let Some(done) = fraction(f) {
                 ui.add(
                     egui::ProgressBar::new(done)
                         .desired_height(8.0)
                         .corner_radius(4)
-                        .fill(if f.busy.is_some() { CYAN } else { FAINT }),
+                        .fill(if f.busy.is_some() {
+                            pal::cyan()
+                        } else {
+                            pal::faint()
+                        }),
                 );
             }
             let (text, color) = status(f);
@@ -357,7 +361,7 @@ impl App {
                 if f.not_shared > 0 {
                     t = format!("{t} ({} here so far.)", get::files(f.not_shared as u32));
                 }
-                ui.label(RichText::new(t).small().color(MUTED));
+                ui.label(RichText::new(t).small().color(pal::muted()));
             }
             if f.skipped > 0 {
                 ui.label(
@@ -366,12 +370,12 @@ impl App {
                         get::files(f.skipped as u32)
                     ))
                     .small()
-                    .color(MUTED),
+                    .color(pal::muted()),
                 );
             }
             ui.horizontal_wrapped(|ui| {
                 for m in &f.members {
-                    let dot = if m.connected { OK } else { FAINT };
+                    let dot = if m.connected { pal::ok() } else { pal::faint() };
                     let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 3.5, dot);
                     let mut name = who(snap, &me, &m.device);
@@ -380,7 +384,7 @@ impl App {
                     } else if !m.can_edit {
                         name.push_str(" (receives only)");
                     }
-                    ui.label(RichText::new(name).small().color(MUTED));
+                    ui.label(RichText::new(name).small().color(pal::muted()));
                     ui.add_space(8.0);
                 }
             });
@@ -409,7 +413,7 @@ impl App {
                         .root
                         .as_ref()
                         .map_or("No folder chosen".to_owned(), |p| p.display().to_string());
-                    ui.label(RichText::new(text).color(MUTED));
+                    ui.label(RichText::new(text).color(pal::muted()));
                     if secondary(ui, "Choose folder…")
                         && let Some(p) = rfd::FileDialog::new().pick_folder()
                     {
@@ -418,7 +422,7 @@ impl App {
                 });
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("Who's in it").small().color(FAINT));
+            ui.label(RichText::new("Who's in it").small().color(pal::faint()));
             // Contacts, and members who are someone else's contacts.
             let mut rows: Vec<(PublicKey, String)> = snap
                 .mutual_contacts()
@@ -432,7 +436,7 @@ impl App {
             if rows.is_empty() {
                 ui.label(
                     RichText::new("Add contacts first: folders are shared with contacts.")
-                        .color(MUTED),
+                        .color(pal::muted()),
                 );
             }
             for (device, name) in rows {
