@@ -15,6 +15,8 @@ pub enum Wake {
     Show,
     /// A notification was clicked: show the window on the Inbox.
     Inbox,
+    /// A message notification was clicked: show that chat.
+    Chat(swarmshare_proto::chat::ConversationId),
     Quit,
 }
 

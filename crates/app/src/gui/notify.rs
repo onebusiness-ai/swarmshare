@@ -48,15 +48,16 @@ impl Notifier {
         }
     }
 
-    /// Shows a notification. Waiting for the click happens on a thread of its own.
-    pub fn show(&self, title: String, body: String) {
+    /// Shows a notification; a click sends `on_click`. Waiting for the click happens on a
+    /// thread of its own.
+    pub fn show(&self, title: String, body: String, on_click: Wake) {
         let this = self.clone();
         let spawned = std::thread::Builder::new()
             .name("notification".into())
             .spawn(move || {
                 let wait = WAITING.fetch_add(1, Ordering::SeqCst) < MAX_WAITING;
                 let clicked = move || {
-                    let _ = this.tx.send(Wake::Inbox);
+                    let _ = this.tx.send(on_click);
                     (this.wake)();
                 };
                 if let Err(e) = platform::show(&title, &body, wait, clicked) {

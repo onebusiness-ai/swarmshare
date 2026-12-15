@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -47,6 +47,10 @@ struct Meta {
     read: HashMap<PublicKey, HashMap<PublicKey, u64>>,
     /// What this device's user has read.
     my_read: HashMap<PublicKey, u64>,
+    /// Per author, the messages deleted here: never taken again.
+    cleared: HashMap<PublicKey, u64>,
+    /// Deleted, and nothing new since.
+    hidden: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -172,10 +176,16 @@ impl Conversation {
         self.messages.push(s);
     }
 
+    fn floor(&self, author: &PublicKey) -> u64 {
+        self.meta.cleared.get(author).copied().unwrap_or(0)
+    }
+
     pub fn has(&self, id: &MessageRef) -> bool {
-        self.seqs
-            .get(&id.author)
-            .is_some_and(|s| s.contains(&id.seq))
+        id.seq <= self.floor(&id.author)
+            || self
+                .seqs
+                .get(&id.author)
+                .is_some_and(|s| s.contains(&id.seq))
     }
 
     /// Stores a checked message; false if it was here already.
@@ -194,31 +204,39 @@ impl Conversation {
         f.write_all(&frame)?;
         f.sync_data()?;
         self.remember(Stored { signed, msg });
+        self.unhide()?;
         Ok(true)
     }
 
     /// The next number for a message by `author`.
     pub fn next_seq(&self, author: &PublicKey) -> u64 {
-        self.seqs
-            .get(author)
-            .and_then(|s| s.last())
-            .map_or(1, |n| n + 1)
+        let held = self.seqs.get(author).and_then(|s| s.last()).copied();
+        held.unwrap_or(0).max(self.floor(author)) + 1
     }
 
     /// Per author, the highest number held with none missing before it.
     pub fn vector(&self) -> Vector {
-        let mut v: Vector = self
+        let authors: BTreeSet<[u8; 32]> = self
             .seqs
-            .iter()
-            .map(|(author, seqs)| {
-                let mut n = 0;
-                for s in seqs {
+            .keys()
+            .chain(self.meta.cleared.keys())
+            .map(|a| *a.as_bytes())
+            .collect();
+        let mut v: Vector = authors
+            .into_iter()
+            .filter_map(|a| PublicKey::from_bytes(&a).ok())
+            .map(|author| {
+                let mut n = self.floor(&author);
+                for s in self.seqs.get(&author).into_iter().flatten() {
+                    if *s <= n {
+                        continue;
+                    }
                     if *s != n + 1 {
                         break;
                     }
                     n = *s;
                 }
-                (*author, n)
+                (author, n)
             })
             .filter(|(_, n)| *n > 0)
             .collect();
@@ -307,14 +325,33 @@ impl Conversation {
             .count()
     }
 
-    /// Deletes this conversation from this device.
-    pub fn delete(self) -> Result<()> {
-        for p in [self.log_path(), self.meta_path()] {
-            match fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("deleting {}", p.display())),
+    /// Deletes the messages from this device. The chat stays known, so the contact's copy
+    /// isn't sent back; it shows again when a new message arrives.
+    pub fn clear(&mut self) -> Result<()> {
+        for (author, seqs) in &self.seqs {
+            if let Some(n) = seqs.last() {
+                let e = self.meta.cleared.entry(*author).or_insert(0);
+                *e = (*e).max(*n);
             }
+        }
+        self.meta.hidden = true;
+        self.save_meta()?;
+        write_atomic(&self.log_path(), &[])?;
+        self.messages.clear();
+        self.seqs.clear();
+        Ok(())
+    }
+
+    /// Deleted and nothing new since.
+    pub fn hidden(&self) -> bool {
+        self.meta.hidden
+    }
+
+    /// Shows a deleted chat again (the user opened it).
+    pub fn unhide(&mut self) -> Result<()> {
+        if self.meta.hidden {
+            self.meta.hidden = false;
+            self.save_meta()?;
         }
         Ok(())
     }
@@ -323,9 +360,7 @@ impl Conversation {
 /// Reads a whole file, for tests and tools.
 #[cfg(test)]
 fn read_all(path: &Path) -> Vec<u8> {
-    let mut b = Vec::new();
-    File::open(path).unwrap().read_to_end(&mut b).unwrap();
-    b
+    fs::read(path).unwrap()
 }
 
 #[cfg(test)]
@@ -412,5 +447,36 @@ mod tests {
         assert_eq!(c.unread(&a.public()), 0);
         c.mark_read().unwrap();
         assert_eq!(c.unread(&b.public()), 0);
+    }
+
+    #[test]
+    fn a_deleted_chat_takes_only_new_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (SecretKey::generate(), SecretKey::generate());
+        let id = ConversationId::direct(&a.public(), &b.public());
+        let mut c = Conversation::new(dir.path(), id, Kind::Direct(b.public())).unwrap();
+        for seq in [1, 2] {
+            let (s, m) = signed(&b, id, seq, "old");
+            c.insert(s, m).unwrap();
+        }
+        let (s, m) = signed(&a, id, 1, "mine");
+        c.insert(s, m).unwrap();
+        c.clear().unwrap();
+        assert!(c.hidden() && c.messages.is_empty());
+        // What the contact sends again is refused; what's new is taken.
+        let (s, m) = signed(&b, id, 2, "old");
+        assert!(!c.insert(s, m).unwrap());
+        assert_eq!(c.next_seq(&a.public()), 2);
+        assert_eq!(c.vector(), {
+            let mut v = vec![(a.public(), 1), (b.public(), 2)];
+            v.sort_by_key(|(k, _)| *k.as_bytes());
+            v
+        });
+        let all = load_all(dir.path());
+        assert!(all[&id].hidden() && all[&id].messages.is_empty());
+        let (s, m) = signed(&b, id, 3, "new");
+        assert!(c.insert(s, m).unwrap());
+        assert!(!c.hidden());
+        assert_eq!(c.messages.len(), 1);
     }
 }

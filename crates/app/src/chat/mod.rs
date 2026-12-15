@@ -9,7 +9,7 @@
 pub mod store;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -67,7 +67,6 @@ pub struct ConversationView {
     /// The newest message: preview, unix ms, written here.
     pub last: Option<(String, u64, bool)>,
     pub unread: usize,
-    pub connected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +197,7 @@ impl Chats {
         let mut out: Vec<ConversationView> = st
             .conversations
             .values()
+            .filter(|c| !c.hidden())
             .map(|c| {
                 let Kind::Direct(peer) = c.kind;
                 let newest = c.messages.iter().max_by_key(|s| s.msg.sent_at);
@@ -206,7 +206,6 @@ impl Chats {
                     peer,
                     last: newest.map(|s| (preview(&s.msg), s.msg.sent_at, s.msg.author == me)),
                     unread: c.unread(&me),
-                    connected: st.peers.contains_key(&peer),
                 }
             })
             .collect();
@@ -272,9 +271,11 @@ impl Chats {
     pub fn direct(&self, peer: PublicKey) -> Result<ConversationId> {
         let id = ConversationId::direct(&self.me(), &peer);
         let mut st = self.lock();
-        if !st.conversations.contains_key(&id) {
-            let c = Conversation::new(&self.0.dir, id, Kind::Direct(peer))?;
-            st.conversations.insert(id, c);
+        match st.conversations.entry(id) {
+            Entry::Vacant(e) => {
+                e.insert(Conversation::new(&self.0.dir, id, Kind::Direct(peer))?);
+            }
+            Entry::Occupied(mut e) => e.get_mut().unhide()?,
         }
         Ok(id)
     }
@@ -335,11 +336,10 @@ impl Chats {
         }
     }
 
-    /// Deletes a conversation from this device (the other side keeps its copy).
+    /// Deletes a conversation's messages from this device (the contact keeps their copy).
     pub fn delete(&self, id: ConversationId) -> Result<()> {
-        let c = self.lock().conversations.remove(&id);
-        if let Some(c) = c {
-            c.delete()?;
+        if let Some(c) = self.lock().conversations.get_mut(&id) {
+            c.clear()?;
         }
         self.repaint();
         Ok(())
@@ -568,11 +568,14 @@ impl Chats {
                 let mut fresh = Vec::new();
                 let have = {
                     let mut st = self.lock();
-                    if !st.conversations.contains_key(&conversation) {
-                        let c = Conversation::new(&self.0.dir, conversation, Kind::Direct(peer))?;
-                        st.conversations.insert(conversation, c);
-                    }
-                    let c = st.conversations.get_mut(&conversation).expect("just made");
+                    let c = match st.conversations.entry(conversation) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => e.insert(Conversation::new(
+                            &self.0.dir,
+                            conversation,
+                            Kind::Direct(peer),
+                        )?),
+                    };
                     for signed in items {
                         let msg = match signed.open_message(may_write) {
                             Ok(m) if m.conversation == conversation => m,

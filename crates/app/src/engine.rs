@@ -9,11 +9,11 @@ use std::{
     collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
-use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey, protocol::Router};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, protocol::Router};
 use serde::{Deserialize, Serialize};
 use swarmshare_proto::{
     ALPN, ShareId, Ticket,
@@ -30,6 +30,7 @@ use tracing::{debug, warn};
 use crate::{
     background,
     book::Book,
+    chat::{self, Chats},
     coordinator::{self, Coordinator, Gate, Registration},
     get, net,
     screen::{self, Screen},
@@ -220,6 +221,8 @@ pub struct Handle {
     pub screen: Screen,
     /// Replicated folders, likewise.
     pub folders: Folders,
+    /// Chats, likewise.
+    pub chats: Chats,
 }
 
 impl Handle {
@@ -271,12 +274,19 @@ pub fn start(
             let _ = notices.send(Event::Notice(text, error));
         },
     );
+    let chats = Chats::new(
+        key.clone(),
+        cfg.data_dir.clone(),
+        gate.clone(),
+        repaint.clone(),
+    );
     let handle = Handle {
         snapshot: snapshot.clone(),
         tx,
         shutdown,
         screen: screen.clone(),
         folders: folders.clone(),
+        chats: chats.clone(),
     };
     let inputs = Inputs {
         commands: rx,
@@ -284,7 +294,7 @@ pub fn start(
         events: event_rx,
     };
     let engine = Engine::new(
-        cfg, key, &saved, snapshot, repaint, events, gate, screen, folders,
+        cfg, key, &saved, snapshot, repaint, events, gate, screen, folders, chats,
     );
     // Installed builds keep the login item pointing at this app (and add it on the first
     // run). Development builds leave it alone unless it's switched in Settings.
@@ -420,6 +430,9 @@ struct Engine {
     gate: Gate,
     screen: Screen,
     folders: Folders,
+    chats: Chats,
+    /// Contacts that were online at the last poll.
+    online: HashSet<PublicKey>,
     reg: Option<Registration>,
     net: Option<Net>,
     download_dir: PathBuf,
@@ -501,6 +514,19 @@ async fn run(mut engine: Engine, saved: Saved, inputs: Inputs) {
 }
 
 /// Who an offer is from, preferring the user's own name for them.
+/// A running app reaches the coordinator every 10 seconds; a little longer allows for a
+/// slow request.
+pub const ONLINE_WITHIN: u64 = 40;
+
+/// Whether the contact's app is running, as far as the coordinator knows.
+pub fn online(c: &Contact) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    c.last_seen
+        .is_some_and(|seen| now.saturating_sub(seen) <= ONLINE_WITHIN)
+}
+
 fn offer_sender(book: &Book, contacts: &[Contact], o: &Offer) -> String {
     let label = book.label_for(contacts, &o.from_device_id);
     if label == o.from_device_id {
@@ -522,6 +548,7 @@ impl Engine {
         gate: Gate,
         screen: Screen,
         folders: Folders,
+        chats: Chats,
     ) -> Self {
         Engine {
             cfg,
@@ -532,6 +559,8 @@ impl Engine {
             gate,
             screen,
             folders,
+            chats,
+            online: HashSet::new(),
             reg: None,
             net: None,
             download_dir: saved.download_dir.clone(),
@@ -673,18 +702,18 @@ impl Engine {
             .accept(ALPN, provider.clone())
             .accept(screen::ALPN, self.screen.clone())
             .accept(folders::ALPN, self.folders.clone())
+            .accept(chat::ALPN, self.chats.clone())
             .spawn();
         let relay_for = relay.clone();
-        self.folders.start(
-            endpoint.clone(),
-            Arc::new(move |peer| {
-                let to = EndpointAddr::new(peer);
-                match &relay_for {
-                    Some(r) => to.with_relay_url(r.clone()),
-                    None => to,
-                }
-            }),
-        );
+        let addr_of: crate::sync::AddrOf = Arc::new(move |peer| {
+            let to = EndpointAddr::new(peer);
+            match &relay_for {
+                Some(r) => to.with_relay_url(r.clone()),
+                None => to,
+            }
+        });
+        self.folders.start(endpoint.clone(), addr_of.clone());
+        self.chats.start(endpoint.clone(), addr_of);
         self.net = Some(Net {
             coord,
             endpoint,
@@ -1215,6 +1244,16 @@ impl Engine {
                                 .filter(|c| c.state == ContactState::Mutual)
                                 .filter_map(|c| c.endpoint_id),
                         );
+                        // A contact who just came online may have messages waiting for them.
+                        let online: HashSet<PublicKey> = contacts
+                            .iter()
+                            .filter(|c| c.state == ContactState::Mutual && online(c))
+                            .filter_map(|c| c.endpoint_id)
+                            .collect();
+                        if online.difference(&self.online).next().is_some() {
+                            self.chats.poke();
+                        }
+                        self.online = online;
                         self.contacts = contacts;
                         // The command line may have changed it. (A damaged file was
                         // reported at startup, and is reported again on the next change.)

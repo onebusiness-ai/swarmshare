@@ -2,6 +2,7 @@
 //!
 //! Styled after the landing page: dark surfaces, cyan/violet accents, rounded cards.
 
+mod chats;
 mod folders;
 mod notify;
 mod screen;
@@ -22,8 +23,11 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
     Stroke, TextStyle, Ui, vec2,
 };
-use iroh::SecretKey;
-use swarmshare_proto::api::{Contact, ContactState, MAX_DEVICE_NAME, Offer};
+use iroh::{PublicKey, SecretKey};
+use swarmshare_proto::{
+    api::{Contact, ContactState, MAX_DEVICE_NAME, Offer},
+    chat::ConversationId,
+};
 
 use self::tray::Wake;
 use crate::{
@@ -285,6 +289,7 @@ fn apply_theme(ctx: &egui::Context) {
 enum Page {
     Send,
     Inbox,
+    Chats,
     Transfers,
     Contacts,
     Folders,
@@ -320,6 +325,7 @@ struct App {
     update_later: Option<String>,
     screen: screen::ScreenUi,
     folders: folders::FoldersUi,
+    chats: chats::ChatsUi,
     /// The menu-bar / tray icon; `None` where the system has no place for one.
     tray: Option<tray::Tray>,
     /// Asks from the icon and from other launches.
@@ -365,6 +371,7 @@ impl App {
             update_later: None,
             screen: screen::ScreenUi::default(),
             folders: folders::FoldersUi::default(),
+            chats: chats::ChatsUi::default(),
             tray,
             wake,
             hidden,
@@ -391,6 +398,12 @@ impl App {
                     self.page = Page::Inbox;
                     show_window(ctx);
                 }
+                Wake::Chat(id) => {
+                    self.hidden = false;
+                    self.page = Page::Chats;
+                    self.chats.open = Some(id);
+                    show_window(ctx);
+                }
                 Wake::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -411,6 +424,7 @@ impl App {
             t.set_status(&tray_status(snap));
         }
         self.notify_new_offers(ctx, snap);
+        self.notify_messages(ctx, snap);
         // Nobody is looking and nothing would be cut short: install a downloaded update now
         // rather than at a next start that may be weeks away.
         let idle = !snap
@@ -435,6 +449,8 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snap = self.engine.snapshot();
         self.skip_ui = self.background(ctx, &snap);
+        #[cfg(feature = "dev-screenshot")]
+        self.dev_chat(&snap);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -478,6 +494,11 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 self.screen_banner(ui, &snap);
                 self.update_banner(ui, &snap);
+                if self.page == Page::Chats {
+                    // Chats scroll their own parts.
+                    self.chats_page(ui, &snap);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -485,6 +506,7 @@ impl eframe::App for App {
                         match self.page {
                             Page::Send => self.send_page(ui, &snap),
                             Page::Inbox => self.inbox_page(ui, &snap),
+                            Page::Chats => {}
                             Page::Transfers => self.transfers_page(ui, &snap),
                             Page::Contacts => self.contacts_page(ui, &snap),
                             Page::Folders => self.folders_page(ui, &snap),
@@ -541,6 +563,7 @@ fn dev_page() -> Option<Page> {
     }
     Some(match std::env::var("SWARMSHARE_DEV_PAGE").ok()?.as_str() {
         "inbox" => Page::Inbox,
+        "chats" => Page::Chats,
         "transfers" => Page::Transfers,
         "contacts" => Page::Contacts,
         "folders" => Page::Folders,
@@ -577,6 +600,7 @@ mod dev {
         pub accepted: bool,
         pub sent: bool,
         pub hid: bool,
+        pub chatted: bool,
     }
 
     impl Shot {
@@ -591,7 +615,17 @@ mod dev {
                 accepted: false,
                 sent: false,
                 hid: false,
+                chatted: false,
             }
+        }
+
+        /// SWARMSHARE_DEV_CHAT=<DEVICE-ID>=<text>|<text>;...: sends these messages once the
+        /// contact is known, and opens the last chat. Works while hidden too.
+        pub fn chats_due(&mut self) -> Option<String> {
+            if self.chatted {
+                return None;
+            }
+            std::env::var("SWARMSHARE_DEV_CHAT").ok()
         }
 
         /// SWARMSHARE_DEV_HIDE=1: hide the window after 3 seconds, as closing it does.
@@ -779,15 +813,10 @@ fn ago(unix: u64) -> String {
     }
 }
 
-/// A running app reaches the coordinator every 10 seconds; a little longer allows for a
-/// slow request.
-const ONLINE_WITHIN: u64 = 40;
-
 /// "Online", or when the contact was last seen; None when the coordinator doesn't say.
-fn presence(last_seen: Option<u64>) -> Option<String> {
-    let seen = last_seen?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    Some(if now.saturating_sub(seen) <= ONLINE_WITHIN {
+fn presence(c: &Contact) -> Option<String> {
+    let seen = c.last_seen?;
+    Some(if crate::engine::online(c) {
         "Online".to_owned()
     } else {
         format!("Last seen {}", ago(seen))
@@ -899,6 +928,8 @@ impl App {
             .count();
         self.nav_item(ui, Page::Send, Icon::Send, "Send", 0);
         self.nav_item(ui, Page::Inbox, Icon::Inbox, "Inbox", snap.offers.len());
+        let unread = self.engine.chats.unread();
+        self.nav_item(ui, Page::Chats, Icon::Chat, "Chats", unread);
         self.nav_item(ui, Page::Transfers, Icon::Transfers, "Transfers", active);
         self.nav_item(ui, Page::Contacts, Icon::Contacts, "Contacts", incoming);
         let invites = self.engine.folders.view().1.len();
@@ -1464,6 +1495,11 @@ impl App {
                     }
                     this.rename_button(ui, snap, c);
                     this.share_screen_button(ui, c);
+                    if let Some(peer) = c.endpoint_id
+                        && secondary(ui, "Message")
+                    {
+                        this.open_chat(peer);
+                    }
                 }
             });
         }
@@ -1513,7 +1549,7 @@ impl App {
                     FontId::proportional(16.0),
                     VIOLET,
                 );
-                let presence = presence(c.last_seen);
+                let presence = presence(c);
                 if presence.as_deref() == Some("Online") {
                     let dot = r.right_bottom() - vec2(5.0, 5.0);
                     ui.painter().circle_filled(dot, 6.0, SURFACE);
@@ -1772,7 +1808,79 @@ impl App {
             });
         if let (true, true, Some(n)) = (away, snap.notify, &self.notifier) {
             let (title, body) = offers_notification(snap, &new);
-            n.show(title, body);
+            n.show(title, body, Wake::Inbox);
+        }
+    }
+
+    #[cfg(feature = "dev-screenshot")]
+    fn dev_chat(&mut self, snap: &Snapshot) {
+        let Some(spec) = self.shot.chats_due() else {
+            return;
+        };
+        let mut plan = Vec::new();
+        for part in spec.split(';') {
+            let Some((to, texts)) = part.split_once('=') else {
+                continue;
+            };
+            let Some(peer) = snap
+                .contacts
+                .iter()
+                .find(|c| c.device_id == to && c.state == ContactState::Mutual)
+                .and_then(|c| c.endpoint_id)
+            else {
+                return; // Not known yet: try again next frame.
+            };
+            plan.push((peer, texts.to_owned()));
+        }
+        self.shot.chatted = true;
+        for (peer, texts) in plan {
+            self.open_chat(peer);
+            if let Some(id) = self.chats.open {
+                for t in texts.split('|') {
+                    let _ = self.engine.chats.send_text(id, t);
+                }
+            }
+        }
+    }
+
+    /// Messages from contacts, while the window is away or showing something else.
+    fn notify_messages(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let incoming = self.engine.chats.take_incoming();
+        if incoming.is_empty() {
+            return;
+        }
+        let away = self.hidden
+            || ctx.input(|i| {
+                let v = i.viewport();
+                v.focused == Some(false) || v.minimized == Some(true)
+            });
+        let (Some(n), true) = (&self.notifier, snap.notify) else {
+            return;
+        };
+        // One notification per chat, with the newest message.
+        let mut per_chat: Vec<(ConversationId, PublicKey, usize, String)> = Vec::new();
+        for m in incoming {
+            let watching =
+                !away && self.page == Page::Chats && self.chats.open == Some(m.conversation);
+            if watching {
+                continue;
+            }
+            match per_chat.iter_mut().find(|c| c.0 == m.conversation) {
+                Some(c) => {
+                    c.2 += 1;
+                    c.3 = m.text;
+                }
+                None => per_chat.push((m.conversation, m.from, 1, m.text)),
+            }
+        }
+        for (id, from, count, text) in per_chat {
+            let name = chats::peer_name(snap, &from);
+            let body = if count > 1 {
+                format!("{text}\n({count} new messages)")
+            } else {
+                text
+            };
+            n.show(name, body, Wake::Chat(id));
         }
     }
 
@@ -2082,6 +2190,7 @@ enum Icon {
     Settings,
     File,
     Folder,
+    Chat,
 }
 
 fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) {
@@ -2150,6 +2259,24 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, kind: Icon, color: Color32) {
                     ],
                     Stroke::new(w * 1.3, color),
                 );
+            }
+        }
+        Icon::Chat => {
+            // A speech bubble with a tail at the bottom left.
+            p.add(Shape::closed_line(
+                vec![
+                    at(-0.85, -0.7),
+                    at(0.85, -0.7),
+                    at(0.85, 0.45),
+                    at(-0.25, 0.45),
+                    at(-0.65, 0.85),
+                    at(-0.6, 0.45),
+                    at(-0.85, 0.45),
+                ],
+                stroke,
+            ));
+            for x in [-0.4, 0.0, 0.4] {
+                p.circle_filled(at(x, -0.12), w * 0.75, color);
             }
         }
         Icon::Folder => {
