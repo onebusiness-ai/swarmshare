@@ -6,6 +6,7 @@ mod chats;
 mod folders;
 mod notify;
 mod screen;
+mod snap;
 mod tray;
 
 use std::{
@@ -296,6 +297,13 @@ enum Page {
     Settings,
 }
 
+#[cfg(feature = "dev-screenshot")]
+enum DevTarget {
+    Direct(PublicKey),
+    NewGroup(String, BTreeSet<PublicKey>),
+    Existing(ConversationId),
+}
+
 /// The group editor's contents.
 struct GroupEdit {
     /// The group being changed; `None` for a new one.
@@ -326,6 +334,8 @@ struct App {
     screen: screen::ScreenUi,
     folders: folders::FoldersUi,
     chats: chats::ChatsUi,
+    /// A snapshot being taken or cropped for a chat.
+    snap: Option<snap::Snap>,
     /// The menu-bar / tray icon; `None` where the system has no place for one.
     tray: Option<tray::Tray>,
     /// Asks from the icon and from other launches.
@@ -372,6 +382,7 @@ impl App {
             screen: screen::ScreenUi::default(),
             folders: folders::FoldersUi::default(),
             chats: chats::ChatsUi::default(),
+            snap: None,
             tray,
             wake,
             hidden,
@@ -449,6 +460,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snap = self.engine.snapshot();
         self.skip_ui = self.background(ctx, &snap);
+        self.poll_snapshot(ctx);
         #[cfg(feature = "dev-screenshot")]
         self.dev_chat(&snap);
     }
@@ -523,6 +535,7 @@ impl eframe::App for App {
             });
 
         self.screen_windows(ui.ctx(), &snap);
+        self.snapshot_window(ui.ctx());
         toasts(ui.ctx(), &snap);
         if hovering {
             drop_overlay(ui.ctx());
@@ -556,6 +569,15 @@ impl eframe::App for App {
             if self.shot.hide_now() {
                 self.hidden = true;
                 hide_window(ui.ctx());
+            }
+            // SWARMSHARE_DEV_SNAPSHOT=1 (with SWARMSHARE_DEV_TEST_SCREEN=1): opens the
+            // snapshot editor on the open chat.
+            if !self.shot.snapped
+                && std::env::var_os("SWARMSHARE_DEV_SNAPSHOT").is_some()
+                && let Some(id) = self.chats_open()
+            {
+                self.shot.snapped = true;
+                self.start_snapshot(ui.ctx(), id);
             }
             self.dev_screen(ui.ctx());
             self.shot.tick(ui.ctx());
@@ -607,6 +629,7 @@ mod dev {
         pub sent: bool,
         pub hid: bool,
         pub chatted: bool,
+        pub snapped: bool,
     }
 
     impl Shot {
@@ -622,6 +645,7 @@ mod dev {
                 sent: false,
                 hid: false,
                 chatted: false,
+                snapped: false,
             }
         }
 
@@ -1828,32 +1852,81 @@ impl App {
         }
     }
 
+    /// SWARMSHARE_DEV_CHAT, parts separated by `;`, each `<where>=<item>|<item>`:
+    /// where is a Device ID (direct chat), `group:<name>@<ID>,<ID>` (creates it) or
+    /// `in:<group name>` (once it has arrived); an item is text, `file:<path>`, or
+    /// `react:<emoji>` (on the newest message from someone else).
     #[cfg(feature = "dev-screenshot")]
     fn dev_chat(&mut self, snap: &Snapshot) {
         let Some(spec) = self.shot.chats_due() else {
             return;
         };
+        let peer = |id: &str| {
+            snap.contacts
+                .iter()
+                .find(|c| c.device_id == id && c.state == ContactState::Mutual)
+                .and_then(|c| c.endpoint_id)
+        };
         let mut plan = Vec::new();
         for part in spec.split(';') {
-            let Some((to, texts)) = part.split_once('=') else {
+            let Some((to, items)) = part.split_once('=') else {
                 continue;
             };
-            let Some(peer) = snap
-                .contacts
-                .iter()
-                .find(|c| c.device_id == to && c.state == ContactState::Mutual)
-                .and_then(|c| c.endpoint_id)
-            else {
-                return; // Not known yet: try again next frame.
+            let target = if let Some(rest) = to.strip_prefix("group:") {
+                let Some((name, ids)) = rest.split_once('@') else {
+                    continue;
+                };
+                let Some(keys) = ids.split(',').map(peer).collect::<Option<Vec<_>>>() else {
+                    return; // Not known yet: try again next frame.
+                };
+                let picked = keys.into_iter().collect();
+                DevTarget::NewGroup(name.to_owned(), picked)
+            } else if let Some(name) = to.strip_prefix("in:") {
+                let found = self
+                    .engine
+                    .chats
+                    .conversations()
+                    .into_iter()
+                    .find(|c| c.group.as_ref().is_some_and(|g| g.name == name));
+                let Some(c) = found else { return };
+                DevTarget::Existing(c.id)
+            } else {
+                let Some(k) = peer(to) else { return };
+                DevTarget::Direct(k)
             };
-            plan.push((peer, texts.to_owned()));
+            plan.push((target, items.to_owned()));
         }
         self.shot.chatted = true;
-        for (peer, texts) in plan {
-            self.open_chat(peer);
-            if let Some(id) = self.chats.open {
-                for t in texts.split('|') {
-                    let _ = self.engine.chats.send_text(id, t, None);
+        for (target, items) in plan {
+            let id = match target {
+                DevTarget::Direct(k) => {
+                    self.open_chat(k);
+                    self.chats.open
+                }
+                DevTarget::NewGroup(name, picked) => {
+                    let members = chats::dev_members(snap, &picked);
+                    self.engine.chats.create_group(&name, members).ok()
+                }
+                DevTarget::Existing(id) => Some(id),
+            };
+            let Some(id) = id else { continue };
+            self.chats.open = Some(id);
+            for item in items.split('|').filter(|i| !i.is_empty()) {
+                if let Some(path) = item.strip_prefix("file:") {
+                    self.attach(id, vec![PathBuf::from(path)]);
+                } else if let Some(emoji) = item.strip_prefix("react:") {
+                    let newest = self
+                        .engine
+                        .chats
+                        .messages(id)
+                        .into_iter()
+                        .rev()
+                        .find(|m| !m.mine && matches!(m.content, chat::Content::Text(_)));
+                    if let Some(m) = newest {
+                        let _ = self.engine.chats.react(id, m.id, emoji);
+                    }
+                } else {
+                    let _ = self.engine.chats.send_text(id, item, None);
                 }
             }
         }

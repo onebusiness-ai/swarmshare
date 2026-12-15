@@ -354,7 +354,7 @@ impl App {
                 let archived = conversations.iter().filter(|c| c.archived).count();
                 if archived > 0 {
                     let label = if self.chats.show_archived {
-                        "← Back to chats".to_owned()
+                        "‹ Back to chats".to_owned()
                     } else {
                         format!("Archived ({archived})")
                     };
@@ -657,7 +657,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if secondary(ui, "← Back") {
+                    if secondary(ui, "‹ Back") {
                         self.chats.info = false;
                         self.chats.adding = None;
                         self.chats.rename = None;
@@ -819,7 +819,12 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     avatar(ui, &name, c.group.is_some(), online, 38.0);
+                    // Leave room for the buttons on the right.
+                    let room = (ui.available_width()
+                        - if c.group.is_some() { 190.0 } else { 70.0 })
+                    .max(80.0);
                     ui.vertical(|ui| {
+                        ui.set_max_width(room);
                         ui.label(RichText::new(&name).strong().color(TEXT));
                         ui.horizontal(|ui| {
                             if let Some(route) = route {
@@ -985,7 +990,7 @@ impl App {
     }
 
     fn chat_menu(&mut self, ui: &mut Ui, c: &ConversationView) {
-        ui.menu_button(RichText::new("  ⋯  ").strong(), |ui| {
+        ui.menu_button(RichText::new("  •••  ").strong(), |ui| {
             let id = c.id;
             let mute = if c.muted {
                 "Unmute"
@@ -1034,7 +1039,7 @@ impl App {
                         .small()
                         .color(CYAN),
                 );
-                if ui.small_button("✕").clicked() {
+                if ui.small_button("×").clicked() {
                     self.chats.reply_to = None;
                 }
             });
@@ -1042,7 +1047,7 @@ impl App {
         if self.chats.editing.is_some() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Editing your message").small().color(CYAN));
-                if ui.small_button("✕").clicked() {
+                if ui.small_button("×").clicked() {
                     self.chats.editing = None;
                     self.chats.drafts.remove(&id);
                 }
@@ -1055,6 +1060,7 @@ impl App {
             focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         let mut send = enter;
         let mut attach = false;
+        let mut snapshot = false;
         let before = self.chats.drafts.get(&id).cloned().unwrap_or_default();
         let editing = self.chats.editing.is_some();
         ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
@@ -1062,7 +1068,22 @@ impl App {
                 send = true;
             }
             if !editing {
-                attach = secondary(ui, "Attach");
+                attach = ui
+                    .add(
+                        egui::Button::new(RichText::new("📎").size(17.0))
+                            .min_size(vec2(40.0, 40.0)),
+                    )
+                    .on_hover_text("Attach files")
+                    .clicked();
+                if crate::snapshot::supported() {
+                    snapshot = ui
+                        .add(
+                            egui::Button::new(RichText::new("📷").size(17.0))
+                                .min_size(vec2(40.0, 40.0)),
+                        )
+                        .on_hover_text("Snapshot: send a picture of part of your screen")
+                        .clicked();
+                }
             }
             let draft = self.chats.drafts.entry(id).or_default();
             ui.add(
@@ -1089,6 +1110,9 @@ impl App {
         if attach && let Some(paths) = rfd::FileDialog::new().pick_files() {
             self.attach(id, paths);
         }
+        if snapshot {
+            self.start_snapshot(&ui.ctx().clone(), id);
+        }
         if send && !text.trim().is_empty() {
             let r = match self.chats.editing.take() {
                 Some(of) => self.engine.chats.edit(id, of, &text),
@@ -1109,6 +1133,19 @@ impl App {
         if let Some(e) = &self.chats.error {
             ui.label(RichText::new(e).small().color(ERR));
         }
+    }
+
+    #[cfg(feature = "dev-screenshot")]
+    pub(super) fn chats_open(&self) -> Option<ConversationId> {
+        self.chats.open
+    }
+
+    pub(super) fn chats_error(&mut self, e: String) {
+        self.chats.error = Some(e);
+    }
+
+    pub(super) fn set_draft(&mut self, id: ConversationId, text: String) {
+        self.chats.drafts.insert(id, text);
     }
 
     /// Posts files in a chat; the draft goes with them as the caption.
@@ -1146,22 +1183,36 @@ impl App {
         show_author: bool,
     ) {
         let max = (ui.available_width() * 0.72).min(560.0);
-        let layout = if m.mine {
-            Layout::right_to_left(Align::TOP)
-        } else {
-            Layout::left_to_right(Align::TOP)
-        };
+        // My bubbles sit on the right: placed by the width they had last frame, because a
+        // frame laid out right to left lets pictures and buttons spill past the edge.
+        let width_key = egui::Id::unique(("bubble-width", m.id.author, m.id.seq));
+        let last_width: Option<f32> = ui.ctx().data(|d| d.get_temp(width_key));
         let id = c.id;
         let me = self.engine.chats.me();
         let can_act = !matches!(m.content, Content::Deleted) && !c.left;
         let mut action: Option<BubbleAction> = None;
-        ui.with_layout(layout, |ui| {
+        ui.horizontal_top(|ui| {
+            if m.mine {
+                let w = last_width.unwrap_or(max + 24.0);
+                ui.add_space((ui.available_width() - w).max(0.0));
+            }
             let resp = Frame::new()
                 .fill(if m.mine { MINE } else { SURFACE_HI })
                 .corner_radius(12)
                 .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
                     ui.set_max_width(max);
+                    // File bubbles get a fixed width, so the picture and buttons fit inside.
+                    if let Content::File(a) = &m.content {
+                        ui.set_width(
+                            if a.thumbnail.is_some() {
+                                300.0_f32
+                            } else {
+                                260.0
+                            }
+                            .min(max),
+                        );
+                    }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         if show_author {
@@ -1219,16 +1270,27 @@ impl App {
                                 tick(ui, m.tick);
                             }
                             if can_act {
-                                ui.menu_button(RichText::new("⋯").size(12.0).color(FAINT), |ui| {
-                                    if let Some(a) = bubble_menu(ui, m) {
-                                        action = Some(a);
-                                    }
-                                });
+                                let more =
+                                    egui::Button::new(RichText::new("•••").size(11.0).color(FAINT))
+                                        .frame(false);
+                                egui::containers::menu::MenuButton::from_button(more).ui(
+                                    ui,
+                                    |ui| {
+                                        if let Some(a) = bubble_menu(ui, m) {
+                                            action = Some(a);
+                                        }
+                                    },
+                                );
                             }
                         });
                     });
                 })
                 .response;
+            let w = resp.rect.width();
+            if last_width.is_none_or(|l| (l - w).abs() > 0.5) {
+                ui.ctx().data_mut(|d| d.insert_temp(width_key, w));
+                ui.ctx().request_repaint();
+            }
             if can_act {
                 resp.context_menu(|ui| {
                     if let Some(a) = bubble_menu(ui, m) {
@@ -1522,6 +1584,11 @@ fn contact_checklist(
             }
         }
     }
+}
+
+#[cfg(feature = "dev-screenshot")]
+pub fn dev_members(snap: &Snapshot, picked: &BTreeSet<PublicKey>) -> Vec<Member> {
+    members_of(snap, picked)
 }
 
 /// Members as the group shows them to everyone: each device's own name, never the private

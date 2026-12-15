@@ -28,7 +28,10 @@ BLAKE3-verified. Open source under the MIT license.
   `SWARMSHARE_DEV_PRESS=1`) saves the window and exits. Never enabled in release builds.
   `SWARMSHARE_DEV_HIDE=1` hides the window after 3 s as closing it does (a second launch shows it).
   `SWARMSHARE_DEV_CHAT=<ID>=<text>|<text>;<ID>=...` sends chat messages once that contact is known
-  (works hidden too) and `SWARMSHARE_DEV_PAGE=chats` shows the Chats page.
+  (works hidden too) and `SWARMSHARE_DEV_PAGE=chats` shows the Chats page. Instead of an ID:
+  `group:<name>@<ID>,<ID>` creates a group, `in:<group>` posts in one; items may be `file:<path>` or
+  `react:<emoji>`. `SWARMSHARE_DEV_SNAPSHOT=1` with `SWARMSHARE_DEV_TEST_SCREEN=1` opens the chat
+  snapshot editor on a test picture (never capture the real screen in tests).
   While hidden, eframe calls only `App::logic`, never `ui`: anything that must work in the
   background (tray, notifications, updates) belongs in `logic`.
 

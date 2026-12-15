@@ -5642,6 +5642,7 @@ dependencies = [
  "data-encoding",
  "dirs",
  "eframe",
+ "egui",
  "enigo",
  "flate2",
  "image",

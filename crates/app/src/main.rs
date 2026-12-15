@@ -19,6 +19,7 @@ mod net;
 mod screen;
 mod seeds;
 mod send;
+mod snapshot;
 mod sync;
 mod update;
 
