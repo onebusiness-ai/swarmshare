@@ -80,6 +80,7 @@ pub struct Snapshot {
     pub chat_auto_mb: u64,
     pub read_receipts: bool,
     pub show_online: bool,
+    pub theme: Theme,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,6 +227,8 @@ pub enum Command {
     /// Fetch files posted in chats by themselves up to this size (MB); 0: never.
     SetChatAutoDownload(u64),
     SetReadReceipts(bool),
+    /// Light, dark, or as the system is.
+    SetTheme(Theme),
     /// Let contacts see when this device is online.
     SetShowOnline(bool),
     Refresh,
@@ -371,6 +374,19 @@ struct Saved {
     read_receipts: bool,
     #[serde(default = "yes")]
     show_online: bool,
+    #[serde(default)]
+    theme: Theme,
+}
+
+/// The window's colours.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// Follow the system's light or dark setting.
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 fn chat_auto_mb() -> u64 {
@@ -427,6 +443,7 @@ impl Saved {
                 chat_auto_mb: chat_auto_mb(),
                 read_receipts: true,
                 show_online: true,
+                theme: Theme::default(),
             })
     }
 }
@@ -524,6 +541,7 @@ struct Engine {
     chat_auto_mb: u64,
     read_receipts: bool,
     show_online: bool,
+    theme: Theme,
     background: bool,
     start_at_login: bool,
     notify: bool,
@@ -659,6 +677,7 @@ impl Engine {
             chat_auto_mb: saved.chat_auto_mb,
             read_receipts: saved.read_receipts,
             show_online: saved.show_online,
+            theme: saved.theme,
         }
     }
 
@@ -731,6 +750,7 @@ impl Engine {
             chat_auto_mb: self.chat_auto_mb,
             read_receipts: self.read_receipts,
             show_online: self.show_online,
+            theme: self.theme,
         };
         let result = serde_json::to_vec_pretty(&saved)
             .map_err(anyhow::Error::from)
@@ -866,6 +886,7 @@ impl Engine {
                 | Command::DeleteGroup(_)
                 | Command::SetChatAutoDownload(_)
                 | Command::SetReadReceipts(_)
+                | Command::SetTheme(_)
         );
         if needs_net && self.net.is_none() {
             if matches!(
@@ -1079,6 +1100,10 @@ impl Engine {
                 self.read_receipts = on;
                 self.chats
                     .set_settings(chat::ChatSettings { read_receipts: on });
+                self.save();
+            }
+            Command::SetTheme(t) => {
+                self.theme = t;
                 self.save();
             }
             Command::SetShowOnline(on) => {
@@ -1750,6 +1775,7 @@ impl Engine {
             snap.chat_auto_mb = self.chat_auto_mb;
             snap.read_receipts = self.read_receipts;
             snap.show_online = self.show_online;
+            snap.theme = self.theme;
         }
         (self.repaint)();
     }
