@@ -779,6 +779,21 @@ fn ago(unix: u64) -> String {
     }
 }
 
+/// A running app reaches the coordinator every 10 seconds; a little longer allows for a
+/// slow request.
+const ONLINE_WITHIN: u64 = 40;
+
+/// "Online", or when the contact was last seen; None when the coordinator doesn't say.
+fn presence(last_seen: Option<u64>) -> Option<String> {
+    let seen = last_seen?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(if now.saturating_sub(seen) <= ONLINE_WITHIN {
+        "Online".to_owned()
+    } else {
+        format!("Last seen {}", ago(seen))
+    })
+}
+
 fn eta(remaining: u64, rate: f64) -> String {
     if rate < 1.0 {
         return String::new();
@@ -1498,6 +1513,12 @@ impl App {
                     FontId::proportional(16.0),
                     VIOLET,
                 );
+                let presence = presence(c.last_seen);
+                if presence.as_deref() == Some("Online") {
+                    let dot = r.right_bottom() - vec2(5.0, 5.0);
+                    ui.painter().circle_filled(dot, 6.0, SURFACE);
+                    ui.painter().circle_filled(dot, 4.5, OK);
+                }
                 if self
                     .edit_contact
                     .as_ref()
@@ -1517,6 +1538,10 @@ impl App {
                         // Their device's own name stays visible next to yours for them.
                         if named && let Some(own) = &c.name {
                             ui.label(RichText::new(own).color(MUTED));
+                        }
+                        if let Some(p) = &presence {
+                            let color = if p == "Online" { OK } else { FAINT };
+                            ui.label(RichText::new(format!("· {p}")).small().color(color));
                         }
                     });
                     ui.label(
@@ -1779,14 +1804,14 @@ impl App {
                             .iter()
                             .any(|t| t.state == TransferState::Running);
                         let text = if busy {
-                            "Your downloads continue after the restart."
+                            "Your downloads continue after SwarmShare reopens."
                         } else {
                             "It also installs by itself next time you open SwarmShare."
                         };
                         ui.label(RichText::new(text).small().color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary(ui, "Restart now", true) {
+                        if primary(ui, "Quit & Reopen", true) {
                             self.restart_into_update(ui.ctx());
                         }
                         if secondary(ui, "Later") {
@@ -1819,7 +1844,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 if u.ready.is_some() {
-                    if primary(ui, "Restart now", true) {
+                    if primary(ui, "Quit & Reopen", true) {
                         self.restart_into_update(ui.ctx());
                     }
                 } else if !u.checking && secondary(ui, "Check now") {

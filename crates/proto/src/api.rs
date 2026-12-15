@@ -190,6 +190,11 @@ pub struct Contact {
     /// Missing from coordinators older than 0.4.
     #[serde(default)]
     pub created_at: Option<u64>,
+    /// Unix seconds: when the contact's device last reached the coordinator (a running app
+    /// does every few seconds). Only for mutual contacts; missing from coordinators older
+    /// than 0.10.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

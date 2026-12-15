@@ -261,7 +261,8 @@ pub fn list_contacts(conn: &Connection, me: &PublicKey) -> Result<Vec<Contact>> 
     let mut stmt = conn.prepare(
         "SELECT d.device_id, d.name, d.endpoint_id,
                 (SELECT created_at FROM contacts WHERE owner = ?1 AND target = d.endpoint_id) AS i_added,
-                (SELECT created_at FROM contacts WHERE owner = d.endpoint_id AND target = ?1) AS they_added
+                (SELECT created_at FROM contacts WHERE owner = d.endpoint_id AND target = ?1) AS they_added,
+                d.last_seen
          FROM devices d
          WHERE d.disabled = 0 AND d.endpoint_id != ?1 AND (
                d.endpoint_id IN (SELECT target FROM contacts WHERE owner = ?1)
@@ -274,6 +275,7 @@ pub fn list_contacts(conn: &Connection, me: &PublicKey) -> Result<Vec<Contact>> 
         let endpoint: String = r.get(2)?;
         let i_added: Option<i64> = r.get(3)?;
         let they_added: Option<i64> = r.get(4)?;
+        let last_seen: i64 = r.get(5)?;
         let state = match (i_added, they_added) {
             (Some(_), Some(_)) => ContactState::Mutual,
             (Some(_), None) => ContactState::Outgoing,
@@ -291,6 +293,8 @@ pub fn list_contacts(conn: &Connection, me: &PublicKey) -> Result<Vec<Contact>> 
             },
             // The later of the two: a mutual contact dates from the second device's add.
             created_at: i_added.max(they_added).map(|t| t as u64),
+            // Whether someone is around is only for people they added too.
+            last_seen: (state == ContactState::Mutual).then_some(last_seen as u64),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -471,11 +475,16 @@ mod tests {
         assert_eq!(bob_view[0].state, ContactState::Incoming);
         assert_eq!(bob_view[0].name.as_deref(), Some("Alice"));
         assert_eq!(bob_view[0].endpoint_id, None);
+        assert_eq!(
+            bob_view[0].last_seen, None,
+            "presence only for mutual contacts"
+        );
 
         add_contact(&mut conn, &b.endpoint_id, &a.device_id).unwrap();
         let a_view = list_contacts(&conn, &a.endpoint_id).unwrap();
         assert_eq!(a_view[0].state, ContactState::Mutual);
         assert_eq!(a_view[0].endpoint_id, Some(b.endpoint_id));
+        assert!(a_view[0].last_seen.is_some_and(|t| t + 60 > now()));
 
         assert!(remove_contact(&mut conn, &b.endpoint_id, &a.device_id).unwrap());
         assert!(
