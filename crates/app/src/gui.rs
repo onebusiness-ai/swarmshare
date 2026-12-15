@@ -331,6 +331,8 @@ struct App {
     /// Set when restarting while in the background, to come back the same way.
     restart_hidden: Arc<AtomicBool>,
     notifier: Option<notify::Notifier>,
+    /// Set by `logic` when this frame draws nothing (hidden, or about to quit or restart).
+    skip_ui: bool,
     /// Where announced offers are remembered (None in tests).
     data_dir: Option<PathBuf>,
     /// Inbox offers already shown or notified, so each is announced once.
@@ -369,6 +371,7 @@ impl App {
             quitting: false,
             restart_hidden: Arc::default(),
             notifier: None,
+            skip_ui: false,
             data_dir: None,
             known_offers: HashSet::new(),
         }
@@ -427,11 +430,18 @@ impl eframe::App for App {
         self.engine.shutdown(Duration::from_secs(3));
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    /// Runs before every frame, and also while the window is hidden (when `ui` doesn't):
+    /// the tray menu, notifications and updates must work then too.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snap = self.engine.snapshot();
-        if self.background(&ui.ctx().clone(), &snap) {
+        self.skip_ui = self.background(ctx, &snap);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.skip_ui {
             return;
         }
+        let snap = self.engine.snapshot();
 
         // Files dropped anywhere go to the Send page.
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
@@ -515,6 +525,10 @@ impl eframe::App for App {
             if std::env::var_os("SWARMSHARE_DEV_RESTART").is_some() && snap.update.ready.is_some() {
                 self.restart_into_update(ui.ctx());
             }
+            if self.shot.hide_now() {
+                self.hidden = true;
+                hide_window(ui.ctx());
+            }
             self.dev_screen(ui.ctx());
             self.shot.tick(ui.ctx());
         }
@@ -562,6 +576,7 @@ mod dev {
         requested: bool,
         pub accepted: bool,
         pub sent: bool,
+        pub hid: bool,
     }
 
     impl Shot {
@@ -575,7 +590,17 @@ mod dev {
                 requested: false,
                 accepted: false,
                 sent: false,
+                hid: false,
             }
+        }
+
+        /// SWARMSHARE_DEV_HIDE=1: hide the window after 3 seconds, as closing it does.
+        pub fn hide_now(&mut self) -> bool {
+            let due = !self.hid
+                && std::env::var_os("SWARMSHARE_DEV_HIDE").is_some()
+                && self.started.elapsed().as_secs_f32() > 3.0;
+            self.hid |= due;
+            due
         }
 
         pub fn tick(&mut self, ctx: &egui::Context) {
