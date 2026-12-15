@@ -7,6 +7,7 @@
 //! The [`api`] module holds the coordinator's HTTP API types and request signing.
 
 pub mod api;
+pub mod chat;
 pub mod folder;
 pub mod release;
 pub mod screen;
