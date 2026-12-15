@@ -2,9 +2,11 @@
 //!
 //! Styled after the landing page: dark surfaces, cyan/violet accents, rounded cards.
 
+mod chats;
 mod folders;
 mod notify;
 mod screen;
+mod snap;
 mod tray;
 
 use std::{
@@ -22,12 +24,15 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
     Stroke, TextStyle, Ui, vec2,
 };
-use iroh::SecretKey;
-use swarmshare_proto::api::{Contact, ContactState, MAX_DEVICE_NAME, Offer};
+use iroh::{PublicKey, SecretKey};
+use swarmshare_proto::{
+    api::{Contact, ContactState, MAX_DEVICE_NAME, Offer},
+    chat::ConversationId,
+};
 
 use self::tray::Wake;
 use crate::{
-    book,
+    book, chat,
     engine::{self, Command, Handle, Snapshot, Status, TransferState},
     get::{self, Phase},
     update,
@@ -285,10 +290,18 @@ fn apply_theme(ctx: &egui::Context) {
 enum Page {
     Send,
     Inbox,
+    Chats,
     Transfers,
     Contacts,
     Folders,
     Settings,
+}
+
+#[cfg(feature = "dev-screenshot")]
+enum DevTarget {
+    Direct(PublicKey),
+    NewGroup(String, BTreeSet<PublicKey>),
+    Existing(ConversationId),
 }
 
 /// The group editor's contents.
@@ -320,6 +333,9 @@ struct App {
     update_later: Option<String>,
     screen: screen::ScreenUi,
     folders: folders::FoldersUi,
+    chats: chats::ChatsUi,
+    /// A snapshot being taken or cropped for a chat.
+    snap: Option<snap::Snap>,
     /// The menu-bar / tray icon; `None` where the system has no place for one.
     tray: Option<tray::Tray>,
     /// Asks from the icon and from other launches.
@@ -365,6 +381,8 @@ impl App {
             update_later: None,
             screen: screen::ScreenUi::default(),
             folders: folders::FoldersUi::default(),
+            chats: chats::ChatsUi::default(),
+            snap: None,
             tray,
             wake,
             hidden,
@@ -391,6 +409,12 @@ impl App {
                     self.page = Page::Inbox;
                     show_window(ctx);
                 }
+                Wake::Chat(id) => {
+                    self.hidden = false;
+                    self.page = Page::Chats;
+                    self.chats.open = Some(id);
+                    show_window(ctx);
+                }
                 Wake::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -411,6 +435,7 @@ impl App {
             t.set_status(&tray_status(snap));
         }
         self.notify_new_offers(ctx, snap);
+        self.notify_messages(ctx, snap);
         // Nobody is looking and nothing would be cut short: install a downloaded update now
         // rather than at a next start that may be weeks away.
         let idle = !snap
@@ -435,6 +460,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snap = self.engine.snapshot();
         self.skip_ui = self.background(ctx, &snap);
+        self.poll_snapshot(ctx);
+        #[cfg(feature = "dev-screenshot")]
+        self.dev_chat(&snap);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -452,8 +480,14 @@ impl eframe::App for App {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.add_files(dropped);
-            self.page = Page::Send;
+            // On an open chat, files go into it; anywhere else, to the Send page.
+            match self.drop_target() {
+                Some(id) => self.attach(id, dropped),
+                None => {
+                    self.add_files(dropped);
+                    self.page = Page::Send;
+                }
+            }
         }
         let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
 
@@ -478,6 +512,11 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 self.screen_banner(ui, &snap);
                 self.update_banner(ui, &snap);
+                if self.page == Page::Chats {
+                    // Chats scroll their own parts.
+                    self.chats_page(ui, &snap);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -485,6 +524,7 @@ impl eframe::App for App {
                         match self.page {
                             Page::Send => self.send_page(ui, &snap),
                             Page::Inbox => self.inbox_page(ui, &snap),
+                            Page::Chats => {}
                             Page::Transfers => self.transfers_page(ui, &snap),
                             Page::Contacts => self.contacts_page(ui, &snap),
                             Page::Folders => self.folders_page(ui, &snap),
@@ -495,6 +535,7 @@ impl eframe::App for App {
             });
 
         self.screen_windows(ui.ctx(), &snap);
+        self.snapshot_window(ui.ctx());
         toasts(ui.ctx(), &snap);
         if hovering {
             drop_overlay(ui.ctx());
@@ -529,6 +570,15 @@ impl eframe::App for App {
                 self.hidden = true;
                 hide_window(ui.ctx());
             }
+            // SWARMSHARE_DEV_SNAPSHOT=1 (with SWARMSHARE_DEV_TEST_SCREEN=1): opens the
+            // snapshot editor on the open chat.
+            if !self.shot.snapped
+                && std::env::var_os("SWARMSHARE_DEV_SNAPSHOT").is_some()
+                && let Some(id) = self.chats_open()
+            {
+                self.shot.snapped = true;
+                self.start_snapshot(ui.ctx(), id);
+            }
             self.dev_screen(ui.ctx());
             self.shot.tick(ui.ctx());
         }
@@ -541,6 +591,7 @@ fn dev_page() -> Option<Page> {
     }
     Some(match std::env::var("SWARMSHARE_DEV_PAGE").ok()?.as_str() {
         "inbox" => Page::Inbox,
+        "chats" => Page::Chats,
         "transfers" => Page::Transfers,
         "contacts" => Page::Contacts,
         "folders" => Page::Folders,
@@ -577,6 +628,8 @@ mod dev {
         pub accepted: bool,
         pub sent: bool,
         pub hid: bool,
+        pub chatted: bool,
+        pub snapped: bool,
     }
 
     impl Shot {
@@ -591,7 +644,18 @@ mod dev {
                 accepted: false,
                 sent: false,
                 hid: false,
+                chatted: false,
+                snapped: false,
             }
+        }
+
+        /// SWARMSHARE_DEV_CHAT=<DEVICE-ID>=<text>|<text>;...: sends these messages once the
+        /// contact is known, and opens the last chat. Works while hidden too.
+        pub fn chats_due(&mut self) -> Option<String> {
+            if self.chatted {
+                return None;
+            }
+            std::env::var("SWARMSHARE_DEV_CHAT").ok()
         }
 
         /// SWARMSHARE_DEV_HIDE=1: hide the window after 3 seconds, as closing it does.
@@ -779,6 +843,16 @@ fn ago(unix: u64) -> String {
     }
 }
 
+/// "Online", or when the contact was last seen; None when the coordinator doesn't say.
+fn presence(c: &Contact) -> Option<String> {
+    let seen = c.last_seen?;
+    Some(if crate::engine::online(c) {
+        "Online".to_owned()
+    } else {
+        format!("Last seen {}", ago(seen))
+    })
+}
+
 fn eta(remaining: u64, rate: f64) -> String {
     if rate < 1.0 {
         return String::new();
@@ -884,6 +958,8 @@ impl App {
             .count();
         self.nav_item(ui, Page::Send, Icon::Send, "Send", 0);
         self.nav_item(ui, Page::Inbox, Icon::Inbox, "Inbox", snap.offers.len());
+        let unread = self.engine.chats.unread();
+        self.nav_item(ui, Page::Chats, Icon::Chat, "Chats", unread);
         self.nav_item(ui, Page::Transfers, Icon::Transfers, "Transfers", active);
         self.nav_item(ui, Page::Contacts, Icon::Contacts, "Contacts", incoming);
         let invites = self.engine.folders.view().1.len();
@@ -1309,6 +1385,16 @@ impl App {
                     .color(MUTED),
                 };
                 ui.horizontal(|ui| {
+                    if t.state == TransferState::Running && p.sources > 0 {
+                        chats::route_badge(
+                            ui,
+                            if p.relayed > 0 {
+                                crate::net::Route::Relay
+                            } else {
+                                crate::net::Route::Direct
+                            },
+                        );
+                    }
                     ui.add(egui::Label::new(status.small()).truncate());
                 });
                 ui.horizontal(|ui| match &t.state {
@@ -1449,6 +1535,11 @@ impl App {
                     }
                     this.rename_button(ui, snap, c);
                     this.share_screen_button(ui, c);
+                    if let Some(peer) = c.endpoint_id
+                        && secondary(ui, "Message")
+                    {
+                        this.open_chat(peer);
+                    }
                 }
             });
         }
@@ -1498,6 +1589,12 @@ impl App {
                     FontId::proportional(16.0),
                     VIOLET,
                 );
+                let presence = presence(c);
+                if presence.as_deref() == Some("Online") {
+                    let dot = r.right_bottom() - vec2(5.0, 5.0);
+                    ui.painter().circle_filled(dot, 6.0, SURFACE);
+                    ui.painter().circle_filled(dot, 4.5, OK);
+                }
                 if self
                     .edit_contact
                     .as_ref()
@@ -1517,6 +1614,10 @@ impl App {
                         // Their device's own name stays visible next to yours for them.
                         if named && let Some(own) = &c.name {
                             ui.label(RichText::new(own).color(MUTED));
+                        }
+                        if let Some(p) = &presence {
+                            let color = if p == "Online" { OK } else { FAINT };
+                            ui.label(RichText::new(format!("· {p}")).small().color(color));
                         }
                     });
                     ui.label(
@@ -1747,7 +1848,134 @@ impl App {
             });
         if let (true, true, Some(n)) = (away, snap.notify, &self.notifier) {
             let (title, body) = offers_notification(snap, &new);
-            n.show(title, body);
+            n.show(title, body, Wake::Inbox);
+        }
+    }
+
+    /// SWARMSHARE_DEV_CHAT, parts separated by `;`, each `<where>=<item>|<item>`:
+    /// where is a Device ID (direct chat), `group:<name>@<ID>,<ID>` (creates it) or
+    /// `in:<group name>` (once it has arrived); an item is text, `file:<path>`, or
+    /// `react:<emoji>` (on the newest message from someone else).
+    #[cfg(feature = "dev-screenshot")]
+    fn dev_chat(&mut self, snap: &Snapshot) {
+        let Some(spec) = self.shot.chats_due() else {
+            return;
+        };
+        let peer = |id: &str| {
+            snap.contacts
+                .iter()
+                .find(|c| c.device_id == id && c.state == ContactState::Mutual)
+                .and_then(|c| c.endpoint_id)
+        };
+        let mut plan = Vec::new();
+        for part in spec.split(';') {
+            let Some((to, items)) = part.split_once('=') else {
+                continue;
+            };
+            let target = if let Some(rest) = to.strip_prefix("group:") {
+                let Some((name, ids)) = rest.split_once('@') else {
+                    continue;
+                };
+                let Some(keys) = ids.split(',').map(peer).collect::<Option<Vec<_>>>() else {
+                    return; // Not known yet: try again next frame.
+                };
+                let picked = keys.into_iter().collect();
+                DevTarget::NewGroup(name.to_owned(), picked)
+            } else if let Some(name) = to.strip_prefix("in:") {
+                let found = self
+                    .engine
+                    .chats
+                    .conversations()
+                    .into_iter()
+                    .find(|c| c.group.as_ref().is_some_and(|g| g.name == name));
+                let Some(c) = found else { return };
+                DevTarget::Existing(c.id)
+            } else {
+                let Some(k) = peer(to) else { return };
+                DevTarget::Direct(k)
+            };
+            plan.push((target, items.to_owned()));
+        }
+        self.shot.chatted = true;
+        for (target, items) in plan {
+            let id = match target {
+                DevTarget::Direct(k) => {
+                    self.open_chat(k);
+                    self.chats.open
+                }
+                DevTarget::NewGroup(name, picked) => {
+                    let members = chats::dev_members(snap, &picked);
+                    self.engine.chats.create_group(&name, members).ok()
+                }
+                DevTarget::Existing(id) => Some(id),
+            };
+            let Some(id) = id else { continue };
+            self.chats.open = Some(id);
+            for item in items.split('|').filter(|i| !i.is_empty()) {
+                if let Some(path) = item.strip_prefix("file:") {
+                    self.attach(id, vec![PathBuf::from(path)]);
+                } else if let Some(emoji) = item.strip_prefix("react:") {
+                    let newest = self
+                        .engine
+                        .chats
+                        .messages(id)
+                        .into_iter()
+                        .rev()
+                        .find(|m| !m.mine && matches!(m.content, chat::Content::Text(_)));
+                    if let Some(m) = newest {
+                        let _ = self.engine.chats.react(id, m.id, emoji);
+                    }
+                } else {
+                    let _ = self.engine.chats.send_text(id, item, None);
+                }
+            }
+        }
+    }
+
+    /// Messages from contacts, while the window is away or showing something else.
+    fn notify_messages(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let incoming = self.engine.chats.take_incoming();
+        if incoming.is_empty() {
+            return;
+        }
+        let away = self.hidden
+            || ctx.input(|i| {
+                let v = i.viewport();
+                v.focused == Some(false) || v.minimized == Some(true)
+            });
+        let (Some(n), true) = (&self.notifier, snap.notify) else {
+            return;
+        };
+        // One notification per chat, with the newest message.
+        let mut per_chat: Vec<(ConversationId, chat::Incoming, usize)> = Vec::new();
+        for m in incoming {
+            let watching =
+                !away && self.page == Page::Chats && self.chats.open == Some(m.conversation);
+            if watching {
+                continue;
+            }
+            match per_chat.iter_mut().find(|c| c.0 == m.conversation) {
+                Some(c) => {
+                    c.2 += 1;
+                    c.1 = m;
+                }
+                None => per_chat.push((m.conversation, m, 1)),
+            }
+        }
+        for (id, m, count) in per_chat {
+            let from = if snap.contacts.iter().any(|c| c.endpoint_id == Some(m.from)) {
+                chats::peer_name(snap, &m.from)
+            } else {
+                m.from_name.clone().unwrap_or_else(|| "Someone".into())
+            };
+            let (title, mut body) = match &m.group {
+                Some(g) => (g.clone(), format!("{from}: {}", m.text)),
+                None => (from, m.text.clone()),
+            };
+            if count > 1 {
+                body.push_str(&format!("\n({count} new messages)"));
+            }
+            n.show(title, body, Wake::Chat(id));
         }
     }
 
@@ -1779,14 +2007,14 @@ impl App {
                             .iter()
                             .any(|t| t.state == TransferState::Running);
                         let text = if busy {
-                            "Your downloads continue after the restart."
+                            "Your downloads continue after SwarmShare reopens."
                         } else {
                             "It also installs by itself next time you open SwarmShare."
                         };
                         ui.label(RichText::new(text).small().color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary(ui, "Restart now", true) {
+                        if primary(ui, "Quit & Reopen", true) {
                             self.restart_into_update(ui.ctx());
                         }
                         if secondary(ui, "Later") {
@@ -1819,7 +2047,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 if u.ready.is_some() {
-                    if primary(ui, "Restart now", true) {
+                    if primary(ui, "Quit & Reopen", true) {
                         self.restart_into_update(ui.ctx());
                     }
                 } else if !u.checking && secondary(ui, "Check now") {
@@ -1901,6 +2129,72 @@ impl App {
             ui.label(
                 RichText::new(
                     "Contacts who download the same file can get parts of it from you too, while SwarmShare is running. Only your mutual contacts can ask, and only for files they were sent themselves.",
+                )
+                .small()
+                .color(MUTED),
+            );
+        });
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Chats").strong());
+            ui.horizontal(|ui| {
+                ui.label("Download files posted in chats by themselves up to");
+                let options: [(u64, &str); 6] = [
+                    (0, "never"),
+                    (5, "5 MB"),
+                    (25, "25 MB"),
+                    (100, "100 MB"),
+                    (500, "500 MB"),
+                    (4096, "4 GB"),
+                ];
+                let current = options
+                    .iter()
+                    .find(|o| o.0 == snap.chat_auto_mb)
+                    .map_or_else(|| format!("{} MB", snap.chat_auto_mb), |o| o.1.to_owned());
+                egui::ComboBox::from_id_salt("chat-auto")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (mb, label) in options {
+                            if ui
+                                .selectable_label(snap.chat_auto_mb == mb, label)
+                                .clicked()
+                            {
+                                self.engine.send(Command::SetChatAutoDownload(mb));
+                            }
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+            let mut receipts = snap.read_receipts;
+            if ui.checkbox(&mut receipts, "Read receipts").changed() {
+                self.engine.send(Command::SetReadReceipts(receipts));
+            }
+            ui.label(
+                RichText::new(
+                    "When off, contacts don't see when you've read their messages, and you don't see when they've read yours.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            let mut show = snap.show_online;
+            if ui
+                .checkbox(&mut show, "Show contacts when I'm online")
+                .changed()
+            {
+                self.engine.send(Command::SetShowOnline(show));
+            }
+            ui.label(
+                RichText::new(
+                    "When off, contacts don't see whether you're online or when you were last seen, and you don't see theirs.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Messages and files go straight between devices; no server keeps them. When two networks don't allow a direct connection, the encrypted data passes through the relay, which can't read it and keeps nothing. A green P2P or red Relay badge shows which is in use.",
                 )
                 .small()
                 .color(MUTED),
@@ -2057,6 +2351,7 @@ enum Icon {
     Settings,
     File,
     Folder,
+    Chat,
 }
 
 fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) {
@@ -2125,6 +2420,24 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, kind: Icon, color: Color32) {
                     ],
                     Stroke::new(w * 1.3, color),
                 );
+            }
+        }
+        Icon::Chat => {
+            // A speech bubble with a tail at the bottom left.
+            p.add(Shape::closed_line(
+                vec![
+                    at(-0.85, -0.7),
+                    at(0.85, -0.7),
+                    at(0.85, 0.45),
+                    at(-0.25, 0.45),
+                    at(-0.65, 0.85),
+                    at(-0.6, 0.45),
+                    at(-0.85, 0.45),
+                ],
+                stroke,
+            ));
+            for x in [-0.4, 0.0, 0.4] {
+                p.circle_filled(at(x, -0.12), w * 0.75, color);
             }
         }
         Icon::Folder => {

@@ -9,6 +9,7 @@
 mod awake;
 mod background;
 mod book;
+mod chat;
 mod coordinator;
 mod engine;
 mod fileio;
@@ -18,6 +19,7 @@ mod net;
 mod screen;
 mod seeds;
 mod send;
+mod snapshot;
 mod sync;
 mod update;
 

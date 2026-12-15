@@ -19,9 +19,9 @@ use swarmshare_proto::{
     ShareId, Ticket,
     api::{
         AUTH_HEADER, AddContactRequest, AnnounceRequest, ContactsResponse, DeviceInfo, ErrorBody,
-        MAX_OFFER_RECIPIENTS, MAX_TICKET_LEN, OffersResponse, PeersResponse, RegisterRequest,
-        SendOfferRequest, SendOfferResponse, ServerInfo, normalize_device_id, validate_device_name,
-        verify_request,
+        MAX_OFFER_RECIPIENTS, MAX_TICKET_LEN, OffersResponse, PeersResponse, PresenceRequest,
+        RegisterRequest, SendOfferRequest, SendOfferResponse, ServerInfo, normalize_device_id,
+        validate_device_name, verify_request,
     },
     validate_file_name,
 };
@@ -45,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         .route("/info", get(info))
         .route("/register", post(register))
         .route("/me", get(me))
+        .route("/presence", post(set_presence))
         .route("/contacts", get(list_contacts).post(add_contact))
         .route("/contacts/{device_id}", delete(remove_contact))
         .route("/announce", post(announce))
@@ -256,6 +257,22 @@ async fn me(
 ) -> ApiResult<Response> {
     let (info, _) = device(&state, &method, &uri, &headers, body).await?;
     ok(info)
+}
+
+async fn set_presence(
+    State(state): State<AppState>,
+    method: Method,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let (me, body) = device(&state, &method, &uri, &headers, body).await?;
+    let req: PresenceRequest = json_body(&body)?;
+    state
+        .db
+        .call(move |c| db::set_presence(c, &me.endpoint_id, req.visible))
+        .await?;
+    ok(serde_json::json!({}))
 }
 
 async fn list_contacts(

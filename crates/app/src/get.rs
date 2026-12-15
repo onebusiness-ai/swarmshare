@@ -101,6 +101,8 @@ pub struct Progress {
     pub part_path: Option<PathBuf>,
     /// Devices it is downloading from right now.
     pub sources: usize,
+    /// How many of them go through the relay.
+    pub relayed: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -605,6 +607,18 @@ fn open_part(
 }
 
 /// A device being downloaded from.
+fn report_sources(opts: &Options, sources: &HashMap<EndpointId, Source>) {
+    let n = sources.len();
+    let relayed = sources
+        .values()
+        .filter(|s| crate::net::route(&s.conn) == Some(crate::net::Route::Relay))
+        .count();
+    opts.report(|p| {
+        p.sources = n;
+        p.relayed = relayed;
+    });
+}
+
 struct Source {
     conn: Connection,
     /// What it holds; `None` when it holds everything (or is too old to say).
@@ -811,8 +825,7 @@ async fn swarm(
                             }
                             src.conn.close(0u32.into(), b"failing");
                             cool.insert(id, Instant::now());
-                            let n = sources.len();
-                            opts.report(|p| p.sources = n);
+                            report_sources(opts, &sources);
                         }
                     }
                 }
@@ -823,8 +836,7 @@ async fn swarm(
                 match r {
                     Ok((conn, have)) => {
                         sources.insert(id, Source { conn, have, in_flight: 0, strikes: 0 });
-                        let n = sources.len();
-                        opts.report(|p| p.sources = n);
+                        report_sources(opts, &sources);
                     }
                     Err(e) => {
                         debug!("source {}: {e:#}", id.fmt_short());
@@ -863,8 +875,7 @@ async fn swarm(
                         if let Some(src) = sources.remove(&id) {
                             src.conn.close(0u32.into(), b"done");
                             cool.insert(id, Instant::now());
-                            let n = sources.len();
-                            opts.report(|p| p.sources = n);
+                            report_sources(opts, &sources);
                         }
                     }
                     Err(e) => debug!("have from {}: {e:#}", id.fmt_short()),
@@ -900,6 +911,8 @@ async fn swarm(
                 rate = if rate == 0.0 { instant } else { 0.7 * rate + 0.3 * instant };
                 (last_tick, last_bytes) = (Instant::now(), st.done_bytes);
                 opts.report(|p| p.rate = rate);
+                // Paths change (relay to direct after hole punching).
+                report_sources(opts, &sources);
                 if !opts.quiet {
                     print_progress(st, start, start_bytes, sources.len());
                 }
@@ -909,7 +922,10 @@ async fn swarm(
     for src in sources.values() {
         src.conn.close(0u32.into(), b"done");
     }
-    opts.report(|p| p.sources = 0);
+    opts.report(|p| {
+        p.sources = 0;
+        p.relayed = 0;
+    });
     if !opts.quiet {
         print_progress(st, start, start_bytes, 0);
         eprintln!();

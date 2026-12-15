@@ -209,6 +209,7 @@ mod tests {
             name: name.map(Into::into),
             endpoint_id: None,
             created_at: Some(1_765_430_000),
+            last_seen: None,
         }
     }
 

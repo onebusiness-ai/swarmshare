@@ -97,7 +97,8 @@ pub struct Signed<T> {
     _kind: std::marker::PhantomData<T>,
 }
 
-trait Domain {
+/// What a signature covers is prefixed with the kind of value, so one kind can't pass for another.
+pub(crate) trait Domain {
     const DOMAIN: &'static [u8];
 }
 

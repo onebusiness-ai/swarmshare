@@ -9,17 +9,18 @@ use std::{
     collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
-use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey, protocol::Router};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, protocol::Router};
 use serde::{Deserialize, Serialize};
 use swarmshare_proto::{
     ALPN, ShareId, Ticket,
     api::{
         Contact, ContactState, Offer, SendOfferRequest, normalize_device_id, validate_device_name,
     },
+    chat::{Attachment, ConversationId, MessageRef},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -30,6 +31,7 @@ use tracing::{debug, warn};
 use crate::{
     background,
     book::Book,
+    chat::{self, Chats},
     coordinator::{self, Coordinator, Gate, Registration},
     get, net,
     screen::{self, Screen},
@@ -75,6 +77,9 @@ pub struct Snapshot {
     pub start_at_login: bool,
     /// A system notification for new Inbox files while the window is closed or not in front.
     pub notify: bool,
+    pub chat_auto_mb: u64,
+    pub read_receipts: bool,
+    pub show_online: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,6 +149,8 @@ pub struct TransferView {
     pub state: TransferState,
     pub out_dir: PathBuf,
     pub saved_as: Option<PathBuf>,
+    /// The chat message it came with.
+    pub chat: Option<(ConversationId, MessageRef)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,6 +211,23 @@ pub enum Command {
     CheckForUpdate,
     /// Invite a contact (Device ID) to watch this screen.
     ShareScreen(String),
+    /// Post files in a chat: they're shared from this device and fetched device to device.
+    ChatAttach {
+        conversation: ConversationId,
+        paths: Vec<PathBuf>,
+        caption: Option<String>,
+        reply_to: Option<MessageRef>,
+    },
+    /// Fetch a file posted in a chat.
+    ChatDownload {
+        conversation: ConversationId,
+        message: MessageRef,
+    },
+    /// Fetch files posted in chats by themselves up to this size (MB); 0: never.
+    SetChatAutoDownload(u64),
+    SetReadReceipts(bool),
+    /// Let contacts see when this device is online.
+    SetShowOnline(bool),
     Refresh,
 }
 
@@ -220,6 +244,8 @@ pub struct Handle {
     pub screen: Screen,
     /// Replicated folders, likewise.
     pub folders: Folders,
+    /// Chats, likewise.
+    pub chats: Chats,
 }
 
 impl Handle {
@@ -271,12 +297,32 @@ pub fn start(
             let _ = notices.send(Event::Notice(text, error));
         },
     );
+    let chats = Chats::new(
+        key.clone(),
+        cfg.data_dir.clone(),
+        gate.clone(),
+        repaint.clone(),
+    );
+    chats.set_settings(chat::ChatSettings {
+        read_receipts: saved.read_receipts,
+    });
+    let (files_tx, mut files_rx) = mpsc::unbounded_channel();
+    chats.on_files(files_tx);
+    let forward = events.clone();
+    rt.spawn(async move {
+        while let Some(f) = files_rx.recv().await {
+            if forward.send(Event::ChatFile(f)).is_err() {
+                break;
+            }
+        }
+    });
     let handle = Handle {
         snapshot: snapshot.clone(),
         tx,
         shutdown,
         screen: screen.clone(),
         folders: folders.clone(),
+        chats: chats.clone(),
     };
     let inputs = Inputs {
         commands: rx,
@@ -284,7 +330,7 @@ pub fn start(
         events: event_rx,
     };
     let engine = Engine::new(
-        cfg, key, &saved, snapshot, repaint, events, gate, screen, folders,
+        cfg, key, &saved, snapshot, repaint, events, gate, screen, folders, chats,
     );
     // Installed builds keep the login item pointing at this app (and add it on the first
     // run). Development builds leave it alone unless it's switched in Settings.
@@ -319,12 +365,25 @@ struct Saved {
     start_at_login: Option<bool>,
     #[serde(default = "yes")]
     notify: bool,
+    #[serde(default = "chat_auto_mb")]
+    chat_auto_mb: u64,
+    #[serde(default = "yes")]
+    read_receipts: bool,
+    #[serde(default = "yes")]
+    show_online: bool,
+}
+
+fn chat_auto_mb() -> u64 {
+    25
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedShare {
     path: PathBuf,
     to: Vec<String>,
+    /// Posted in a chat (no Inbox offer).
+    #[serde(default)]
+    chat: bool,
     /// Already in the recipients' inboxes: don't offer again after a restart (an
     /// accepted offer is gone, and offering again would bring it back).
     #[serde(default)]
@@ -341,6 +400,8 @@ struct SavedTransfer {
     out_dir: PathBuf,
     state: TransferState,
     saved_as: Option<PathBuf>,
+    #[serde(default)]
+    chat: Option<(ConversationId, MessageRef)>,
 }
 
 fn yes() -> bool {
@@ -363,6 +424,9 @@ impl Saved {
                 background: true,
                 start_at_login: None,
                 notify: true,
+                chat_auto_mb: chat_auto_mb(),
+                read_receipts: true,
+                show_online: true,
             })
     }
 }
@@ -386,12 +450,26 @@ enum Event {
     },
     Renamed(Result<Registration>),
     UpdateChecked(Result<Option<String>>),
+    ChatFile(chat::FileArrived),
+    ChatPosted(String, Result<()>),
+}
+
+/// A file being shared to post in a chat once it's ready.
+#[derive(Debug, Clone)]
+struct ChatPost {
+    conversation: ConversationId,
+    caption: Option<String>,
+    reply_to: Option<MessageRef>,
 }
 
 struct ShareEntry {
     key: u64,
     path: PathBuf,
     to: Vec<String>,
+    /// Shared for a chat.
+    chat: bool,
+    /// To post once ready (not after a restart: it was posted then).
+    post: Option<ChatPost>,
     share: Option<Arc<send::Share>>,
     error: Option<String>,
     offered: bool,
@@ -408,6 +486,7 @@ struct Net {
     endpoint: Endpoint,
     provider: send::Provider,
     relay: Option<RelayUrl>,
+    addr_of: crate::sync::AddrOf,
     router: Router,
 }
 
@@ -420,6 +499,9 @@ struct Engine {
     gate: Gate,
     screen: Screen,
     folders: Folders,
+    chats: Chats,
+    /// Contacts that were online at the last poll.
+    online: HashSet<PublicKey>,
     reg: Option<Registration>,
     net: Option<Net>,
     download_dir: PathBuf,
@@ -439,6 +521,9 @@ struct Engine {
     polling: bool,
     update: UpdateView,
     help_others: bool,
+    chat_auto_mb: u64,
+    read_receipts: bool,
+    show_online: bool,
     background: bool,
     start_at_login: bool,
     notify: bool,
@@ -501,6 +586,19 @@ async fn run(mut engine: Engine, saved: Saved, inputs: Inputs) {
 }
 
 /// Who an offer is from, preferring the user's own name for them.
+/// A running app reaches the coordinator every 10 seconds; a little longer allows for a
+/// slow request.
+pub const ONLINE_WITHIN: u64 = 40;
+
+/// Whether the contact's app is running, as far as the coordinator knows.
+pub fn online(c: &Contact) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    c.last_seen
+        .is_some_and(|seen| now.saturating_sub(seen) <= ONLINE_WITHIN)
+}
+
 fn offer_sender(book: &Book, contacts: &[Contact], o: &Offer) -> String {
     let label = book.label_for(contacts, &o.from_device_id);
     if label == o.from_device_id {
@@ -522,6 +620,7 @@ impl Engine {
         gate: Gate,
         screen: Screen,
         folders: Folders,
+        chats: Chats,
     ) -> Self {
         Engine {
             cfg,
@@ -532,6 +631,8 @@ impl Engine {
             gate,
             screen,
             folders,
+            chats,
+            online: HashSet::new(),
             reg: None,
             net: None,
             download_dir: saved.download_dir.clone(),
@@ -555,6 +656,9 @@ impl Engine {
             background: saved.background,
             start_at_login: saved.start_at_login.unwrap_or_else(update::supported),
             notify: saved.notify,
+            chat_auto_mb: saved.chat_auto_mb,
+            read_receipts: saved.read_receipts,
+            show_online: saved.show_online,
         }
     }
 
@@ -578,6 +682,8 @@ impl Engine {
                 key,
                 path: s.path,
                 to: s.to,
+                chat: s.chat,
+                post: None,
                 share: None,
                 error: None,
                 offered: s.offered,
@@ -613,6 +719,7 @@ impl Engine {
                 .map(|s| SavedShare {
                     path: s.path.clone(),
                     to: s.to.clone(),
+                    chat: s.chat,
                     offered: s.offered,
                 })
                 .collect(),
@@ -621,6 +728,9 @@ impl Engine {
             background: self.background,
             start_at_login: Some(self.start_at_login),
             notify: self.notify,
+            chat_auto_mb: self.chat_auto_mb,
+            read_receipts: self.read_receipts,
+            show_online: self.show_online,
         };
         let result = serde_json::to_vec_pretty(&saved)
             .map_err(anyhow::Error::from)
@@ -673,25 +783,30 @@ impl Engine {
             .accept(ALPN, provider.clone())
             .accept(screen::ALPN, self.screen.clone())
             .accept(folders::ALPN, self.folders.clone())
+            .accept(chat::ALPN, self.chats.clone())
             .spawn();
         let relay_for = relay.clone();
-        self.folders.start(
-            endpoint.clone(),
-            Arc::new(move |peer| {
-                let to = EndpointAddr::new(peer);
-                match &relay_for {
-                    Some(r) => to.with_relay_url(r.clone()),
-                    None => to,
-                }
-            }),
-        );
+        let addr_of: crate::sync::AddrOf = Arc::new(move |peer| {
+            let to = EndpointAddr::new(peer);
+            match &relay_for {
+                Some(r) => to.with_relay_url(r.clone()),
+                None => to,
+            }
+        });
+        self.folders.start(endpoint.clone(), addr_of.clone());
+        self.chats.start(endpoint.clone(), addr_of.clone());
+        self.chats.set_my_name(&reg.name);
         self.net = Some(Net {
             coord,
             endpoint,
             provider,
             relay,
+            addr_of,
             router,
         });
+        if !self.show_online {
+            self.send_presence();
+        }
         self.reg = Some(reg);
 
         for key in self.shares.iter().map(|s| s.key).collect::<Vec<_>>() {
@@ -749,9 +864,14 @@ impl Engine {
                 | Command::SetContactName { .. }
                 | Command::SaveGroup { .. }
                 | Command::DeleteGroup(_)
+                | Command::SetChatAutoDownload(_)
+                | Command::SetReadReceipts(_)
         );
         if needs_net && self.net.is_none() {
-            if matches!(cmd, Command::Share { .. } | Command::Accept(_)) {
+            if matches!(
+                cmd,
+                Command::Share { .. } | Command::Accept(_) | Command::ChatAttach { .. }
+            ) {
                 self.notice(
                     "Not connected yet; this will start once SwarmShare is online.",
                     false,
@@ -775,6 +895,8 @@ impl Engine {
                         key,
                         path,
                         to: to.clone(),
+                        chat: false,
+                        post: None,
                         share: None,
                         error: None,
                         offered: false,
@@ -908,6 +1030,62 @@ impl Engine {
                 self.notify = on;
                 self.save();
             }
+            Command::ChatAttach {
+                conversation,
+                paths,
+                caption,
+                reply_to,
+            } => {
+                let mut caption = caption;
+                for path in paths {
+                    if !path.is_file() && !path.is_dir() {
+                        let shown = path.display().to_string();
+                        self.notice(format!("{shown} is not a file or folder."), true);
+                        continue;
+                    }
+                    let key = self.next_key();
+                    self.shares.push(ShareEntry {
+                        key,
+                        path,
+                        to: Vec::new(),
+                        chat: true,
+                        // The caption and reply go with the first file.
+                        post: Some(ChatPost {
+                            conversation,
+                            caption: caption.take(),
+                            reply_to,
+                        }),
+                        share: None,
+                        error: None,
+                        offered: true,
+                    });
+                    self.hash_share(key);
+                }
+                self.save();
+            }
+            Command::ChatDownload {
+                conversation,
+                message,
+            } => {
+                if let Some((a, via)) = self.chats.attachment(conversation, message) {
+                    self.chat_download(conversation, message, &a, via);
+                }
+            }
+            Command::SetChatAutoDownload(mb) => {
+                self.chat_auto_mb = mb;
+                self.save();
+            }
+            Command::SetReadReceipts(on) => {
+                self.read_receipts = on;
+                self.chats
+                    .set_settings(chat::ChatSettings { read_receipts: on });
+                self.save();
+            }
+            Command::SetShowOnline(on) => {
+                self.show_online = on;
+                self.save();
+                self.send_presence();
+            }
             Command::SetBackground(on) => {
                 self.background = on;
                 self.save();
@@ -1026,6 +1204,7 @@ impl Engine {
                 out_dir: self.download_dir.clone(),
                 state: TransferState::Running,
                 saved_as: None,
+                chat: None,
             },
             progress: rx,
             task: None,
@@ -1033,6 +1212,110 @@ impl Engine {
         self.start_transfer(id);
         self.save();
         self.delete_offer(offer.id);
+    }
+
+    /// Shares a file for a chat: once it's ready, posts it with a ticket (and a preview for
+    /// pictures), and tells the tracker this device has it.
+    fn post_file(
+        &self,
+        endpoint: Endpoint,
+        coord: Coordinator,
+        share: Arc<send::Share>,
+        path: PathBuf,
+        post: ChatPost,
+    ) {
+        let (chats, events) = (self.chats.clone(), self.events.clone());
+        tokio::spawn(async move {
+            // The ticket must carry the relay address, which is known once online.
+            net::wait_online(&endpoint, Duration::from_secs(10)).await;
+            let ticket = Ticket {
+                provider: endpoint.addr(),
+                share: share.id,
+            };
+            let thumbnail = if path.is_file() {
+                tokio::task::spawn_blocking(move || chat::thumb::make(&path))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let name = share.manifest.name.clone();
+            let r = chats.send_attachment(
+                post.conversation,
+                Attachment {
+                    name: name.clone(),
+                    size: share.manifest.size,
+                    files: share.files,
+                    ticket: ticket.to_string(),
+                    thumbnail,
+                    caption: post.caption.filter(|c| !c.trim().is_empty()),
+                    reply_to: post.reply_to,
+                },
+            );
+            if let Err(e) = coord.announce(share.id, true).await {
+                debug!("announce failed: {e:#}");
+            }
+            let _ = events.send(Event::ChatPosted(name, r));
+        });
+    }
+
+    /// Starts fetching a file posted in a chat (once).
+    fn chat_download(
+        &mut self,
+        conversation: ConversationId,
+        message: MessageRef,
+        a: &Attachment,
+        via: Option<PublicKey>,
+    ) {
+        if self
+            .transfers
+            .iter()
+            .any(|t| t.saved.chat == Some((conversation, message)))
+        {
+            return;
+        }
+        let Ok(mut ticket) = a.ticket.parse::<Ticket>() else {
+            return;
+        };
+        // In a group, a file by someone who isn't a contact comes through members who are.
+        if let (Some(via), Some(net)) = (via, &self.net) {
+            ticket.provider = (net.addr_of)(via);
+        }
+        let from = self
+            .contacts
+            .iter()
+            .find(|c| c.endpoint_id == Some(message.author))
+            .map_or_else(|| "a chat".to_owned(), |c| self.book.label(c).to_owned());
+        let id = self.next_key();
+        let (_, rx) = watch::channel(get::Progress::default());
+        self.transfers.push(TransferEntry {
+            saved: SavedTransfer {
+                id,
+                ticket: ticket.to_string(),
+                name: a.name.clone(),
+                from,
+                size: a.size,
+                out_dir: self.download_dir.clone(),
+                state: TransferState::Running,
+                saved_as: None,
+                chat: Some((conversation, message)),
+            },
+            progress: rx,
+            task: None,
+        });
+        self.start_transfer(id);
+        self.save();
+    }
+
+    fn send_presence(&self) {
+        let Some(net) = &self.net else { return };
+        let (coord, visible) = (net.coord.clone(), self.show_online);
+        tokio::spawn(async move {
+            if let Err(e) = coord.set_presence(visible).await {
+                debug!("presence setting not sent: {e:#}");
+            }
+        });
     }
 
     fn delete_offer(&self, id: String) {
@@ -1152,6 +1435,17 @@ impl Engine {
                 match result {
                     Ok(share) => {
                         entry.share = Some(share.clone());
+                        if let (Some(post), Some(net)) = (entry.post.take(), &self.net) {
+                            let path = entry.path.clone();
+                            self.post_file(
+                                net.endpoint.clone(),
+                                net.coord.clone(),
+                                share,
+                                path,
+                                post,
+                            );
+                            return;
+                        }
                         let to = entry.to.clone();
                         if !entry.offered
                             && let Some(net) = &self.net
@@ -1215,6 +1509,23 @@ impl Engine {
                                 .filter(|c| c.state == ContactState::Mutual)
                                 .filter_map(|c| c.endpoint_id),
                         );
+                        // A contact who just came online may have messages waiting for them.
+                        let online: HashSet<PublicKey> = contacts
+                            .iter()
+                            .filter(|c| c.state == ContactState::Mutual && online(c))
+                            .filter_map(|c| c.endpoint_id)
+                            .collect();
+                        let offline: HashSet<PublicKey> = contacts
+                            .iter()
+                            .filter(|c| {
+                                c.state == ContactState::Mutual
+                                    && c.last_seen.is_some()
+                                    && !self::online(c)
+                            })
+                            .filter_map(|c| c.endpoint_id)
+                            .collect();
+                        self.chats.set_presence(online.clone(), offline);
+                        self.online = online;
                         self.contacts = contacts;
                         // The command line may have changed it. (A damaged file was
                         // reported at startup, and is reported again on the next change.)
@@ -1303,8 +1614,19 @@ impl Engine {
                     format!("This device is now called \"{}\".", reg.name),
                     false,
                 );
+                self.chats.set_my_name(&reg.name);
                 self.reg = Some(reg);
             }
+            Event::ChatFile(f) => {
+                let limit = self.chat_auto_mb.saturating_mul(1024 * 1024);
+                if f.attachment.size <= limit {
+                    self.chat_download(f.conversation, f.message, &f.attachment, f.via);
+                }
+            }
+            Event::ChatPosted(name, Err(e)) => {
+                self.notice(format!("Couldn't post {name}: {e:#}"), true);
+            }
+            Event::ChatPosted(_, Ok(())) => {}
             Event::UpdateChecked(result) => {
                 self.update.checking = false;
                 match result {
@@ -1401,6 +1723,7 @@ impl Engine {
                 state: t.saved.state.clone(),
                 out_dir: t.saved.out_dir.clone(),
                 saved_as: t.saved.saved_as.clone(),
+                chat: t.saved.chat,
             })
             .collect();
         {
@@ -1424,6 +1747,9 @@ impl Engine {
             snap.background = self.background;
             snap.start_at_login = self.start_at_login;
             snap.notify = self.notify;
+            snap.chat_auto_mb = self.chat_auto_mb;
+            snap.read_receipts = self.read_receipts;
+            snap.show_online = self.show_online;
         }
         (self.repaint)();
     }

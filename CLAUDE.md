@@ -27,6 +27,11 @@ BLAKE3-verified. Open source under the MIT license.
   (and `SWARMSHARE_DEV_WAIT`, `SWARMSHARE_DEV_ACCEPT=1`, `SWARMSHARE_DEV_SEND=<file>=<ID>` +
   `SWARMSHARE_DEV_PRESS=1`) saves the window and exits. Never enabled in release builds.
   `SWARMSHARE_DEV_HIDE=1` hides the window after 3 s as closing it does (a second launch shows it).
+  `SWARMSHARE_DEV_CHAT=<ID>=<text>|<text>;<ID>=...` sends chat messages once that contact is known
+  (works hidden too) and `SWARMSHARE_DEV_PAGE=chats` shows the Chats page. Instead of an ID:
+  `group:<name>@<ID>,<ID>` creates a group, `in:<group>` posts in one; items may be `file:<path>` or
+  `react:<emoji>`. `SWARMSHARE_DEV_SNAPSHOT=1` with `SWARMSHARE_DEV_TEST_SCREEN=1` opens the chat
+  snapshot editor on a test picture (never capture the real screen in tests).
   While hidden, eframe calls only `App::logic`, never `ui`: anything that must work in the
   background (tray, notifications, updates) belongs in `logic`.
 
@@ -114,6 +119,11 @@ up (x.9 -> (x+1).0.0). 0.10.x predates this rule, so the next feature release af
   before using anything. Never write outside the folder or through a link (`disk::check_parents`),
   never overwrite or delete without moving the old file to `.swarmshare-versions`, and only pass on
   changes whose data this device has written. Receive-only members' changes are never sent.
+- Chat (`crates/app/src/chat/`, wire types in `crates/proto/src/chat.rs`): device to device between
+  mutual contacts only, gated on both sides like files; no server ever holds messages. Every message
+  is signed by its author and checked (`open_message`) before it's stored. A message waits on the
+  author's device until the contact is reachable. Deleting a chat keeps a marker so the contact's
+  copy isn't taken back in.
 - Bump the ALPN suffix (`swarmshare/transfer/N`) and `Manifest::VERSION` on breaking wire changes.
 - Must build and behave identically on Windows, macOS and Linux: no Unix-only APIs without a
   `cfg(windows)` counterpart.

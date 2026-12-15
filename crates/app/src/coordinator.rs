@@ -189,6 +189,13 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Whether contacts may see when this device is online.
+    pub async fn set_presence(&self, visible: bool) -> Result<()> {
+        let body = serde_json::to_vec(&swarmshare_proto::api::PresenceRequest { visible })?;
+        self.send(Method::POST, "/presence", Some(body)).await?;
+        Ok(())
+    }
+
     pub async fn announce(&self, share: ShareId, complete: bool) -> Result<()> {
         let body = serde_json::to_vec(&AnnounceRequest { share, complete })?;
         self.send(Method::POST, "/announce", Some(body)).await?;

@@ -155,6 +155,13 @@ pub struct RegisterRequest {
     pub token: Option<String>,
 }
 
+/// `POST /presence`: whether contacts may see when this device is online. A device that hides
+/// its own presence doesn't see its contacts' either. Coordinators before 1.0 don't have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceRequest {
+    pub visible: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub device_id: String,
@@ -190,6 +197,11 @@ pub struct Contact {
     /// Missing from coordinators older than 0.4.
     #[serde(default)]
     pub created_at: Option<u64>,
+    /// Unix seconds: when the contact's device last reached the coordinator (a running app
+    /// does every few seconds). Only for mutual contacts; missing from coordinators older
+    /// than 0.10.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
