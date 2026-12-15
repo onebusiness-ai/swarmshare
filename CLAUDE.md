@@ -26,6 +26,9 @@ BLAKE3-verified. Open source under the MIT license.
   `SWARMSHARE_DEV_SCREENSHOT=out.png SWARMSHARE_DEV_PAGE=inbox|transfers|contacts|settings`
   (and `SWARMSHARE_DEV_WAIT`, `SWARMSHARE_DEV_ACCEPT=1`, `SWARMSHARE_DEV_SEND=<file>=<ID>` +
   `SWARMSHARE_DEV_PRESS=1`) saves the window and exits. Never enabled in release builds.
+  `SWARMSHARE_DEV_HIDE=1` hides the window after 3 s as closing it does (a second launch shows it).
+  While hidden, eframe calls only `App::logic`, never `ui`: anything that must work in the
+  background (tray, notifications, updates) belongs in `logic`.
 
 ## Layout
 
